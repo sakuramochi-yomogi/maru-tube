@@ -105,6 +105,17 @@ adb shell am start -n "$PKG/.MainActivity"
 sleep 5
 shot "01-launch.png"
 dump_ui "01-launch.xml"
+# Pixel Launcher等のANRダイアログでアプリが前面に来ないことがあるため、
+# 診断ボタンが見えるまでANRを閉じて再起動を最大3回試す (0.5.1 CIで発生)
+for i in 1 2 3; do
+  if grep -q "診断をコピー" artifacts/01-launch.xml; then break; fi
+  echo "main screen not visible yet (attempt $i), dismissing ANR and relaunching"
+  dismiss_anr artifacts/01-launch.xml || true
+  adb shell am start -n "$PKG/.MainActivity"
+  sleep 5
+  shot "01-launch.png"
+  dump_ui "01-launch.xml"
+done
 
 # --- 診断/丸画面フェーズ (0.3) ---
 DIAG_OK=0
@@ -113,7 +124,7 @@ echo "diagnostics copy button present: $DIAG_OK"
 
 # --- 0.5 UI存在確認: 履歴/再生リスト/画質設定 ---
 UI05_OK=1
-for label in "履歴・続きから" "再生リスト" "画質:" "音声のみ"; do
+for label in "履歴・続きから" "再生リスト" "画質:" "音声のみ" "画面OFFでも音声継続"; do
   if grep -q "$label" artifacts/01-launch.xml; then
     echo "0.5 UI present: $label"
   else
