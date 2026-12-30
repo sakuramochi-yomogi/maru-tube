@@ -1,0 +1,272 @@
+package jp.maruclaude.marutube
+
+import android.app.Activity
+import android.app.ActivityOptions
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Outline
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.inputmethod.EditorInfo
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.TextView
+
+/** メイン画面 (開いたとき): 検索・URL・結果リスト・丸画面起動。 */
+class MainActivity : Activity() {
+
+    private lateinit var searchInput: EditText
+    private lateinit var urlInput: EditText
+    private lateinit var status: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var listView: ListView
+    private var items: List<VideoItem> = emptyList()
+    private var lastQuery: String = ""
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(buildLayout())
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun buildLayout(): View {
+        val pad = Ui.dp(this, 16f)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Ui.BG)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        root.addView(Ui.label(this, "まるチューブ", 24f, bold = true))
+        root.addView(Ui.label(this, Ui.diagnostics(this), 11f, Ui.MUTED).apply {
+            setPadding(0, Ui.dp(this@MainActivity, 2f), 0, Ui.dp(this@MainActivity, 12f))
+        })
+
+        // 検索行
+        val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        searchInput = EditText(this).apply {
+            hint = "キーワードで検索"
+            setTextColor(Ui.TEXT)
+            setHintTextColor(Ui.MUTED)
+            background = Ui.roundedBg(Ui.SURFACE, 12f, this@MainActivity)
+            setPadding(pad, Ui.dp(this@MainActivity, 10f), pad, Ui.dp(this@MainActivity, 10f))
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    doSearch()
+                    true
+                } else false
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val searchButton = Ui.button(this, "検索", accent = true).apply {
+            setOnClickListener { doSearch() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        searchRow.addView(searchInput)
+        searchRow.addView(searchButton)
+        root.addView(searchRow)
+
+        // URL行
+        val urlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
+        urlInput = EditText(this).apply {
+            hint = "YouTubeのURLを貼り付け"
+            setTextColor(Ui.TEXT)
+            setHintTextColor(Ui.MUTED)
+            background = Ui.roundedBg(Ui.SURFACE, 12f, this@MainActivity)
+            setPadding(pad, Ui.dp(this@MainActivity, 10f), pad, Ui.dp(this@MainActivity, 10f))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val playUrlButton = Ui.button(this, "再生").apply {
+            setOnClickListener {
+                val url = extractYoutubeUrl(urlInput.text.toString())
+                if (url == null) {
+                    setStatus("YouTubeのURLとして読み取れませんでした")
+                } else {
+                    openPlayer(url, null, null)
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        urlRow.addView(urlInput)
+        urlRow.addView(playUrlButton)
+        root.addView(urlRow)
+
+        // 丸画面ボタン
+        val roundButton = Ui.button(this, "● 丸画面で開く", accent = true).apply {
+            setOnClickListener { openRound() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 12f) }
+        }
+        root.addView(roundButton)
+
+        progress = ProgressBar(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = Ui.dp(this@MainActivity, 12f)
+            }
+        }
+        root.addView(progress)
+
+        status = Ui.label(this, "", 13f, Ui.MUTED).apply {
+            setPadding(0, Ui.dp(this@MainActivity, 10f), 0, Ui.dp(this@MainActivity, 6f))
+        }
+        root.addView(status)
+
+        listView = ListView(this).apply {
+            divider = null
+            setBackgroundColor(Ui.BG)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            setOnItemClickListener { _, _, position, _ ->
+                val item = items.getOrNull(position) ?: return@setOnItemClickListener
+                openPlayer(item.url, item.title, item.thumbnailUrl)
+            }
+        }
+        root.addView(listView)
+        return root
+    }
+
+    private fun doSearch() {
+        val query = searchInput.text.toString().trim()
+        if (query.isEmpty()) {
+            // キーワードがURLなら直接再生
+            val url = extractYoutubeUrl(query)
+            if (url != null) openPlayer(url, null, null)
+            return
+        }
+        extractYoutubeUrl(query)?.let {
+            openPlayer(it, null, null)
+            return
+        }
+        lastQuery = query
+        progress.visibility = View.VISIBLE
+        setStatus("検索中: $query")
+        YouTubeRepository.search(query) { results, error ->
+            progress.visibility = View.GONE
+            if (error != null) {
+                setStatus("検索に失敗: $error")
+            } else {
+                items = results
+                listView.adapter = ResultAdapter()
+                setStatus("${results.size}件 (タップで再生)")
+            }
+        }
+    }
+
+    private fun openRound() {
+        val intent = Intent(this, RoundActivity::class.java).apply {
+            val q = searchInput.text.toString().trim().ifEmpty { lastQuery }
+            if (q.isNotEmpty() && extractYoutubeUrl(q) == null) {
+                putExtra(RoundActivity.EXTRA_QUERY, q)
+            }
+        }
+        try {
+            val options = ActivityOptions.makeBasic().setLaunchDisplayId(2)
+            startActivity(intent, options.toBundle())
+            setStatus("丸画面 (displayId=2) で開きました。閉じて確認してください")
+        } catch (e: Exception) {
+            // displayId=2 で開けない環境では通常起動にフォールバック
+            setStatus("丸画面で開けなかったため通常起動します: ${e.javaClass.simpleName} ${e.message}")
+            startActivity(intent)
+        }
+    }
+
+    private fun openPlayer(url: String, title: String?, thumbnailUrl: String?) {
+        startActivity(Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_URL, url)
+            putExtra(PlayerActivity.EXTRA_TITLE, title)
+            putExtra(PlayerActivity.EXTRA_THUMBNAIL, thumbnailUrl)
+        })
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
+        val url = when (intent.action) {
+            Intent.ACTION_SEND -> extractYoutubeUrl(intent.getStringExtra(Intent.EXTRA_TEXT))
+            Intent.ACTION_VIEW -> extractYoutubeUrl(intent.dataString)
+            else -> null
+        }
+        if (url != null) {
+            setStatus("リンクを受け取りました: $url")
+            openPlayer(url, null, null)
+        }
+    }
+
+    private fun setStatus(text: String) {
+        status.text = text
+    }
+
+    private inner class ResultAdapter : BaseAdapter() {
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): VideoItem = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val item = items[position]
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, Ui.dp(this@MainActivity, 6f), 0, Ui.dp(this@MainActivity, 6f))
+            }
+            val thumb = ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(Ui.SURFACE)
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, Ui.dp(this@MainActivity, 10f).toFloat())
+                    }
+                }
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(
+                    Ui.dp(this@MainActivity, 128f), Ui.dp(this@MainActivity, 72f)
+                )
+                tag = item.thumbnailUrl
+            }
+            ThumbLoader.load(item.thumbnailUrl) { bitmap: Bitmap? ->
+                if (thumb.tag == item.thumbnailUrl && bitmap != null) thumb.setImageBitmap(bitmap)
+            }
+            row.addView(thumb)
+
+            val texts = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(Ui.dp(this@MainActivity, 12f), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            texts.addView(Ui.label(this@MainActivity, item.title, 15f).apply { maxLines = 2 })
+            val meta = buildString {
+                append(item.uploader)
+                append("  ")
+                append(if (item.isLive) "LIVE" else formatDuration(item.durationSec))
+                if (item.isShort) append("  Shorts")
+            }
+            texts.addView(Ui.label(this@MainActivity, meta, 12f, Ui.MUTED))
+            row.addView(texts)
+            return row
+        }
+    }
+}

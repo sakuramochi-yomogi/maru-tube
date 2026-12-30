@@ -1,0 +1,42 @@
+# まるチューブ バージョン履歴
+
+## 0.1 (2026-12-30) 試作
+
+設計書 (`../DESIGN.md`) §5 の 0.1 範囲。検索→再生の最短経路。
+
+### 内容
+- 新規アプリ `jp.maruclaude.marutube`、専用署名鍵を新規作成 (全版共通、配布物には含めない)
+- NewPipeExtractor v0.27.2 (JitPack、最新安定版) + OkHttp Downloader自前実装、
+  `NewPipe.init(downloader, Localization("ja","JP"), ContentCountry("JP"))`。
+  Extractorの型は `YouTubeRepository` 内に閉じ、UIには自前データ型だけ渡す。
+- メイン画面: キーワード検索 / 結果リスト / URL貼り付け / 共有・リンク受付 /
+  「丸画面で開く」(`launchDisplayId=2`、失敗時フォールバック+理由表示)
+- 丸画面: 音声検索 (権限処理含む) / 検索結果カルーセル (円形サムネイル、上下フリック、
+  中央タップ再生、安全域内に文字・ボタン)
+- プレイヤー: 一体型ストリーム (MP4優先・360p目安) を MediaPlayer+SurfaceView で
+  フィット表示。中央タップ再生/停止、左右ダブルタップ±10秒、縁アーク表示+アークドラッグシーク。
+  ライブはHLSフォールバック試行。音量キーは横取りしない。
+- エラー表示 (理由+例外種別+再試行)、診断表示 (版/Extractor版/displayId/画面サイズ)
+- GPL-3.0: `LICENSE` と README に明記
+
+### ビルド環境の注意
+- 手動ビルド (aapt2/kotlinc/d8/apksigner)。Extractor v0.27.2 が Kotlin 2.5 製のため
+  kotlinc 2.5.0 を新規取得して使用 (既存の2.0.21/2.2.20ではコンパイル不可)。
+  build-tools 37.0.0 も新規取得。d8のKotlinメタデータ警告は実行に影響なし。
+
+### 検証済み
+- APKビルド成功。`apksigner verify` OK (v3署名、CN=MaruTube)。
+- `aapt2 dump badging`: package `jp.maruclaude.marutube`、versionCode 1 / versionName 0.1、
+  minSdk 33 / targetSdk 35、ラベル「まるチューブ」。
+- APK内 classes.dex にアプリ全Activity・Extractor・OkHttp・jsoup・Rhino・nanojson・
+  protobuf の含有を確認。
+
+### 未確認 (実機・ネットワーク)
+- **JVM単体テストで現在のYouTubeへの検索/ストリーム取得は確認できていない。**
+  開発環境の通信制限 (プロキシが youtube.com への直接接続を拒否:
+  "Other TCP connections is turned off") により、Extractorの検索リクエスト
+  (`youtube.com/sw.js_data` 等) と動画情報取得 (`youtubei/v1/visitor_id`) が
+  どちらも接続段階で失敗した。Extractor自体の動作不良ではなく環境側の制限と判断。
+  実機 (通常回線) での確認が必要。
+- 実機未確認: 閉じた状態での丸画面表示・音声検索・カルーセル操作・再生・
+  アークシーク・共有リンク受付・発熱/電池。

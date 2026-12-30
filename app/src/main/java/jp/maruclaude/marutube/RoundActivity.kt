@@ -1,0 +1,450 @@
+package jp.maruclaude.marutube
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import kotlin.math.abs
+
+/**
+ * 丸画面 (466x466想定): 音声検索ホーム + 検索結果カルーセル。
+ * 文字とボタンは中央の安全域 (内接正方形 ≒ 一辺の71%) の内側に置く。
+ */
+class RoundActivity : Activity() {
+
+    companion object {
+        const val EXTRA_QUERY = "query"
+        private const val REQUEST_RECORD_AUDIO = 1001
+    }
+
+    private lateinit var container: FrameLayout
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var lastQuery: String = ""
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Ui.fullscreen(this)
+        container = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
+        setContentView(container)
+        val query = intent?.getStringExtra(EXTRA_QUERY)
+        if (!query.isNullOrBlank()) {
+            doSearch(query)
+        } else {
+            showHome()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val query = intent.getStringExtra(EXTRA_QUERY)
+        if (!query.isNullOrBlank()) doSearch(query)
+    }
+
+    override fun onDestroy() {
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+        super.onDestroy()
+    }
+
+    /** 中央安全域に収まる縦レイアウトを返す。 */
+    private fun safeColumn(): LinearLayout {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val params = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        // 内接正方形の余白 ≒ (1 - 1/√2)/2 ≒ 14.6%。少し緩めて12%。
+        val margin = (resources.displayMetrics.widthPixels * 0.12f).toInt()
+        params.setMargins(margin, margin, margin, margin)
+        column.layoutParams = params
+        return column
+    }
+
+    private fun showHome(message: String? = null) {
+        container.removeAllViews()
+        val column = safeColumn()
+        column.addView(Ui.label(this, "まるチューブ", 20f, bold = true).apply {
+            gravity = Gravity.CENTER
+        })
+        if (message != null) {
+            column.addView(Ui.label(this, message, 13f, Ui.MUTED).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, Ui.dp(this@RoundActivity, 6f), 0, 0)
+            })
+        }
+        val micSize = Ui.dp(this, 132f)
+        val mic = Button(this).apply {
+            text = "🎤\n音声検索"
+            textSize = 18f
+            setTextColor(Ui.TEXT)
+            background = Ui.circleBg(Ui.ACCENT)
+            layoutParams = LinearLayout.LayoutParams(micSize, micSize).apply {
+                topMargin = Ui.dp(this@RoundActivity, 18f)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            setOnClickListener { startVoiceSearch() }
+        }
+        column.addView(mic)
+        column.addView(Ui.label(this, Ui.diagnostics(this), 10f, Ui.MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, Ui.dp(this@RoundActivity, 14f), 0, 0)
+        })
+        container.addView(column)
+    }
+
+    private fun showLoading(text: String) {
+        container.removeAllViews()
+        val column = safeColumn()
+        column.addView(ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        })
+        column.addView(Ui.label(this, text, 15f).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, Ui.dp(this@RoundActivity, 12f), 0, 0)
+        })
+        container.addView(column)
+    }
+
+    private fun showError(text: String, retry: () -> Unit) {
+        container.removeAllViews()
+        val column = safeColumn()
+        column.addView(Ui.label(this, "うまくいきませんでした", 17f, bold = true).apply {
+            gravity = Gravity.CENTER
+        })
+        column.addView(Ui.label(this, text, 13f, Ui.MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, Ui.dp(this@RoundActivity, 8f), 0, Ui.dp(this@RoundActivity, 14f))
+        })
+        column.addView(Ui.button(this, "もう一度", accent = true).apply {
+            setOnClickListener { retry() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        })
+        column.addView(Ui.button(this, "ホームへ").apply {
+            setOnClickListener { showHome() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+        })
+        container.addView(column)
+    }
+
+    private fun doSearch(query: String) {
+        lastQuery = query
+        showLoading("検索中\n$query")
+        YouTubeRepository.search(query) { items, error ->
+            if (isFinishing || isDestroyed) return@search
+            if (error != null) {
+                showError(error) { doSearch(query) }
+            } else {
+                showCarousel(items)
+            }
+        }
+    }
+
+    private fun showCarousel(items: List<VideoItem>) {
+        container.removeAllViews()
+        val carousel = CarouselView(this, items) { item ->
+            startActivity(Intent(this, PlayerActivity::class.java).apply {
+                putExtra(PlayerActivity.EXTRA_URL, item.url)
+                putExtra(PlayerActivity.EXTRA_TITLE, item.title)
+                putExtra(PlayerActivity.EXTRA_THUMBNAIL, item.thumbnailUrl)
+            })
+        }
+        container.addView(
+            carousel,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ),
+        )
+        // 左下 (安全域内) にホームへ戻る小ボタン
+        val home = Ui.button(this, "⌂").apply {
+            setOnClickListener { showHome() }
+        }
+        val size = Ui.dp(this, 52f)
+        val margin = (resources.displayMetrics.widthPixels * 0.14f).toInt()
+        container.addView(home, FrameLayout.LayoutParams(size, size).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+            setMargins(margin, 0, 0, margin)
+        })
+        // 右下に音声検索の小ボタン
+        val mic = Ui.button(this, "🎤", accent = true).apply {
+            setOnClickListener { startVoiceSearch() }
+        }
+        container.addView(mic, FrameLayout.LayoutParams(size, size).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            setMargins(0, 0, margin, margin)
+        })
+    }
+
+    private fun startVoiceSearch() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showError("この端末では音声認識が使えません") { showHome() }
+            return
+        }
+        speechRecognizer?.destroy()
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = recognizer
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = showLoading("聞いています…\n話してください")
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() = showLoading("認識中…")
+            override fun onError(error: Int) {
+                val text = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH -> "聞き取れませんでした"
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "声が聞こえませんでした"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "マイクの許可が必要です"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                        "音声認識の通信に失敗しました"
+                    else -> "音声認識エラー (コード $error)"
+                }
+                showError(text) { startVoiceSearch() }
+            }
+
+            override fun onResults(results: Bundle?) {
+                val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val query = texts?.firstOrNull()?.trim()
+                if (query.isNullOrEmpty()) {
+                    showError("聞き取れませんでした") { startVoiceSearch() }
+                } else {
+                    doSearch(query)
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        recognizer.startListening(intent)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                startVoiceSearch()
+            } else {
+                showError("マイクの許可がないと音声検索できません") { startVoiceSearch() }
+            }
+        }
+    }
+}
+
+/**
+ * 検索結果カルーセル: 中央に1件大きく、上下に前後の候補を小さく半透明で表示。
+ * 上下フリック/ドラッグで送り、中央タップで再生。
+ */
+class CarouselView(
+    context: android.content.Context,
+    private val items: List<VideoItem>,
+    private val onPlay: (VideoItem) -> Unit,
+) : View(context) {
+
+    private var index = 0
+    private val bitmaps = mutableMapOf<String, Bitmap>()
+    private val loading = mutableSetOf<String>()
+
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val dimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(140, 0, 0, 0) }
+    private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.SURFACE }
+    private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Ui.TEXT
+        textSize = Ui.dp(context, 16f).toFloat()
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+    }
+    private val metaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Ui.MUTED
+        textSize = Ui.dp(context, 12.5f).toFloat()
+    }
+    private val countPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Ui.MUTED
+        textSize = Ui.dp(context, 11f).toFloat()
+        textAlign = Paint.Align.CENTER
+    }
+
+    init {
+        setBackgroundColor(Ui.BG)
+        preloadAround()
+    }
+
+    private fun preloadAround() {
+        for (i in index - 1..index + 1) {
+            val item = items.getOrNull(i) ?: continue
+            val url = item.thumbnailUrl ?: continue
+            if (bitmaps.containsKey(url) || loading.contains(url)) continue
+            loading.add(url)
+            ThumbLoader.load(url) { bitmap ->
+                loading.remove(url)
+                if (bitmap != null) {
+                    bitmaps[url] = bitmap
+                    invalidate()
+                }
+            }
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cx = w / 2f
+        val safe = minOf(w, h) * 0.707f // 内接正方形の一辺
+
+        // 前後の候補 (小さく、上下の三日月寄り)
+        drawSideItem(canvas, items.getOrNull(index - 1), cx, h * 0.10f, safe * 0.34f)
+        drawSideItem(canvas, items.getOrNull(index + 1), cx, h * 0.90f, safe * 0.34f)
+
+        val item = items.getOrNull(index) ?: return
+        // 中央サムネイル (円形マスク)
+        val thumbR = safe * 0.34f
+        val thumbCy = h * 0.38f
+        drawCircularThumb(canvas, item, cx, thumbCy, thumbR)
+
+        // タイトル (最大2行、安全域幅)
+        val textWidth = (safe * 0.96f).toInt()
+        val titleLayout = StaticLayout.Builder
+            .obtain(item.title, 0, item.title.length, titlePaint, textWidth)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setMaxLines(2)
+            .setEllipsize(android.text.TextUtils.TruncateAt.END)
+            .build()
+        canvas.save()
+        canvas.translate(cx - textWidth / 2f, thumbCy + thumbR + Ui.dp(context, 10f))
+        titleLayout.draw(canvas)
+        canvas.restore()
+
+        val meta = buildString {
+            append(item.uploader)
+            append("  ")
+            append(if (item.isLive) "LIVE" else formatDuration(item.durationSec))
+            if (item.isShort) append("  Shorts")
+        }
+        metaPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText(
+            meta, cx,
+            thumbCy + thumbR + Ui.dp(context, 10f) + titleLayout.height + Ui.dp(context, 18f),
+            metaPaint,
+        )
+        canvas.drawText("${index + 1} / ${items.size}", cx, h * 0.965f, countPaint)
+    }
+
+    private fun drawSideItem(canvas: Canvas, item: VideoItem?, cx: Float, cy: Float, diameter: Float) {
+        if (item == null) return
+        val r = diameter / 2f
+        drawCircularThumb(canvas, item, cx, cy, r)
+        canvas.drawCircle(cx, cy, r, dimPaint)
+    }
+
+    private fun drawCircularThumb(canvas: Canvas, item: VideoItem, cx: Float, cy: Float, r: Float) {
+        val bitmap = item.thumbnailUrl?.let { bitmaps[it] }
+        if (bitmap == null) {
+            canvas.drawCircle(cx, cy, r, placeholderPaint)
+            return
+        }
+        val path = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
+        canvas.save()
+        canvas.clipPath(path)
+        // 中央を正方形に切り取って円に収める (centerCrop)
+        val side = minOf(bitmap.width, bitmap.height)
+        val srcLeft = (bitmap.width - side) / 2
+        val srcTop = (bitmap.height - side) / 2
+        val src = android.graphics.Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
+        val dst = RectF(cx - r, cy - r, cx + r, cy + r)
+        canvas.drawBitmap(bitmap, src, dst, thumbPaint)
+        canvas.restore()
+    }
+
+    private var downY = 0f
+    private var downX = 0f
+    private var downTime = 0L
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = event.y
+                downX = event.x
+                downTime = event.eventTime
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val dy = event.y - downY
+                val dx = event.x - downX
+                val dt = (event.eventTime - downTime).coerceAtLeast(1)
+                val velocityY = dy / dt * 1000f // px/sec
+                val threshold = height * 0.12f
+                when {
+                    dy < -threshold || velocityY < -600f -> move(+1)
+                    dy > threshold || velocityY > 600f -> move(-1)
+                    abs(dx) < Ui.dp(context, 24f) && abs(dy) < Ui.dp(context, 24f) -> {
+                        // タップ: 上部=前へ、下部=次へ、中央=再生
+                        when {
+                            event.y < height * 0.20f -> move(-1)
+                            event.y > height * 0.80f -> move(+1)
+                            else -> items.getOrNull(index)?.let(onPlay)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun move(delta: Int) {
+        val next = (index + delta).coerceIn(0, items.lastIndex)
+        if (next != index) {
+            index = next
+            preloadAround()
+            invalidate()
+        }
+    }
+}

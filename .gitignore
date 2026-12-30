@@ -1,0 +1,6 @@
+# 署名鍵は絶対に公開・配布しない
+maru-tube.keystore
+# ビルド生成物
+app/build/
+# 依存JAR (fetch-deps.sh で再取得。版とsha256はREADME参照)
+deps/*.jar
