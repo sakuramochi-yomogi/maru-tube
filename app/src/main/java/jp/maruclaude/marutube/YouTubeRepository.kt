@@ -28,6 +28,7 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
@@ -47,9 +48,51 @@ import java.util.concurrent.TimeUnit
  */
 object YouTubeRepository {
 
-    /** Extractor通信とExoPlayer再生で共通に使うUser-Agent。 */
+    /**
+     * 既定のUser-Agent。Extractor通信でヘッダー指定が無い場合と、
+     * 発行クライアント不明のストリーム再生で共通に使う。
+     */
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+
+    /**
+     * ストリームURLの発行クライアント (クエリの c=) に合わせたUser-Agent。
+     *
+     * googlevideoのURLは発行したInnerTubeクライアントに紐付くことがあり、
+     * 違うUAで取得すると403になる場合がある。0.4実機では分離型URLの初回取得が
+     * 403になり、再取得後に再生できた。ExtractorはVisionOSクライアントで
+     * ストリームURLを取得する経路を持つため、そのURLではExtractor自身が使う
+     * VisionOS用UAを再生側でも使う。それ以外は既定UA。
+     * 戻り値は (User-Agent, 診断ログ用の種別名)。
+     */
+    fun userAgentForStreamUrl(url: String?): Pair<String, String> {
+        val client = safeQueryParam(url, "c")
+        val isVisionOs = client.equals("VISIONOS", ignoreCase = true) ||
+            (!url.isNullOrBlank() && runCatching {
+                YoutubeParsingHelper.isVisionOsStreamingUrl(url)
+            }.getOrDefault(false))
+        return if (isVisionOs) {
+            YoutubeParsingHelper.getVisionOsUserAgent(Localization("ja", "JP")) to "VISIONOS"
+        } else {
+            USER_AGENT to "default"
+        }
+    }
+
+    /** URLクエリから安全なパラメータだけを取り出す (診断用。トークン類は対象外)。 */
+    fun safeQueryParam(url: String?, name: String): String? {
+        if (url.isNullOrBlank() || name !in setOf("c", "itag", "mime", "source")) return null
+        val query = url.substringAfter('?', "")
+        if (query.isEmpty()) return null
+        for (pair in query.split('&')) {
+            val key = pair.substringBefore('=')
+            if (key == name) {
+                return java.net.URLDecoder.decode(
+                    pair.substringAfter('=', ""), "UTF-8"
+                ).takeIf { it.isNotBlank() }?.take(64)
+            }
+        }
+        return null
+    }
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -171,11 +214,14 @@ object YouTubeRepository {
                 "video",
                 "選択方式=PROGRESSIVE label=$label itag=${chosen.itag}" +
                     " format=${chosen.format} delivery=${chosen.deliveryMethod}" +
-                    " codec=${chosen.codec ?: "不明"} host=${DiagLog.hostOf(chosen.url)}"
+                    " codec=${chosen.codec ?: "不明"} host=${DiagLog.hostOf(chosen.url)}" +
+                    " client=${safeQueryParam(chosen.url, "c") ?: "不明"}" +
+                    " ua=${userAgentForStreamUrl(chosen.url).second}"
             )
             return detail(
                 info, url, chosen.url!!, null, PlaybackKind.PROGRESSIVE, label,
                 chosen.width, chosen.height, isLive, chosen.format?.mimeType, null,
+                streamItag = chosen.itag,
             )
         }
 
@@ -188,14 +234,19 @@ object YouTubeRepository {
                 "選択方式=MERGED label=$label videoItag=${videoOnly.itag}" +
                     " format=${videoOnly.format} delivery=${videoOnly.deliveryMethod}" +
                     " codec=${videoOnly.codec ?: "不明"} host=${DiagLog.hostOf(videoOnly.url)}" +
+                    " client=${safeQueryParam(videoOnly.url, "c") ?: "不明"}" +
+                    " ua=${userAgentForStreamUrl(videoOnly.url).second}" +
                     " / audioItag=${audio.itag} format=${audio.format}" +
                     " delivery=${audio.deliveryMethod} codec=${audio.codec ?: "不明"}" +
-                    " bitrate=${audio.averageBitrate} host=${DiagLog.hostOf(audio.url)}"
+                    " bitrate=${audio.averageBitrate} host=${DiagLog.hostOf(audio.url)}" +
+                    " client=${safeQueryParam(audio.url, "c") ?: "不明"}" +
+                    " ua=${userAgentForStreamUrl(audio.url).second}"
             )
             return detail(
                 info, url, videoOnly.url!!, audio.url!!, PlaybackKind.MERGED, label,
                 videoOnly.width, videoOnly.height, isLive,
                 videoOnly.format?.mimeType, audio.format?.mimeType,
+                streamItag = videoOnly.itag, audioItag = audio.itag,
             )
         }
 
@@ -235,6 +286,8 @@ object YouTubeRepository {
         isLive: Boolean,
         streamMimeType: String? = null,
         audioMimeType: String? = null,
+        streamItag: Int? = null,
+        audioItag: Int? = null,
     ): VideoDetail = VideoDetail(
         url = info.url ?: fallbackUrl,
         title = info.name ?: "(タイトルなし)",
@@ -250,6 +303,8 @@ object YouTubeRepository {
         isLive = isLive,
         streamMimeType = streamMimeType,
         audioMimeType = audioMimeType,
+        streamItag = streamItag,
+        audioItag = audioItag,
     )
 
     /**

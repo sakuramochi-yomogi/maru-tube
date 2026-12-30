@@ -1,5 +1,47 @@
 # まるチューブ バージョン履歴
 
+## 0.4.1 (2026-12-30) 初回403対策
+
+### 実機0.4の結果 (2026-12-30)
+- ストリーム在庫は一体型0件・分離映像12件・音声5件・HLS有。
+  720p分離型 (映像itag136 AVC + 音声itag140 AAC) の合体再生を選択。
+- 初回再生で403 (`ERROR_CODE_IO_BAD_HTTP_STATUS`) が2回連続し
+  (同じURLの再prepareでも403)、自動復旧2回目の動画情報再取得後に再生成功。
+  以後はメイン画面で143秒、丸画面で25秒 (いずれも操作で終了まで) 停滞なし。
+  bufferedは先行して増え続けた。再生自体は解決し、残る課題は
+  初回403による開始まで約10秒の遅延。
+
+### 変更
+- User-AgentをストリームURLの発行クライアントに合わせるよう変更。
+  0.4でも既定UA (Firefox系) はExtractor通信と共通だったが、Extractorは
+  VisionOSクライアントでストリームURLを取得する経路を持ち、その通信では
+  VisionOS用UAが使われる。googlevideoのURLは発行クライアントに紐付くことが
+  あるため、再生側でもURLの `c=` を見て、VISIONOSならExtractor自身の
+  `YoutubeParsingHelper.getVisionOsUserAgent` を、それ以外は既定UAを使う。
+  `ResolvingDataSource` でリクエストごとに差し替えるため、分離型の映像/音声や
+  HLS/DASHのセグメントで発行クライアントが混ざっても追従する。
+  接続15秒/読み取り30秒タイムアウトとクロスプロトコルリダイレクト許可は明示を維持。
+- 選択方式・再生開始の診断ログに発行クライアント (`c=`) と使用UA種別
+  (`ua=VISIONOS` / `ua=default`)、itagを追加。
+- HTTPエラー時は発生ストリームを診断ログへ記録する
+  (`httpError status=403 role=映像/音声/主ストリーム itag=... client=... ua=...
+  host=... mime=... source=...`)。URL全体やトークンは記録せず、
+  安全なクエリ (`c`/`itag`/`mime`/`source`) だけを使う。
+  エラー報告 (コピー用) にも同じ詳細を含める。
+- 復旧の高速化: 403の場合は同じURLの再prepareを省略し、即座に動画情報を
+  取り直して同じ位置から再開する。自動復旧の上限2回と位置保持、
+  「再接続中… (n/2)」表示は維持。
+- versionName 0.4.1 / versionCode 6。同じapplicationId・同じ署名鍵。
+
+### 検証
+- ローカルビルド成功、`apksigner verify` OK (証明書は0.4と同一)、
+  `aapt2 dump badging` (versionCode 6 / versionName 0.4.1)、
+  APK内リソース (publicsuffixes.gz、META-INF/services、dex) 含有確認済み。
+- APKサイズ: 5,619,817 bytes、
+  sha256 `f6b2cb908aa734916c345136de9ca86bdc1200a92180275bf8733ea5a214af4d`。
+- エミュレータ結果はCI実行後に追記する。bot判定で再生に到達しない場合は
+  403対策の実効は実機確認が必要。
+
 ## 0.4 (2026-12-30) Media3 ExoPlayer移行+ストリーム選択改善
 
 ### 実機0.3の結果 (2026-12-30)

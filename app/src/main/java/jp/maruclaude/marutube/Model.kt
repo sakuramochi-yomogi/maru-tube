@@ -2,7 +2,7 @@ package jp.maruclaude.marutube
 
 /** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
 object Versions {
-    const val APP = "0.4"
+    const val APP = "0.4.1"
     const val EXTRACTOR = "v0.27.2"
 }
 
@@ -52,6 +52,10 @@ data class VideoDetail(
     val streamMimeType: String? = null,
     /** 分離型音声のMIMEタイプ */
     val audioMimeType: String? = null,
+    /** 主ストリームのitag (403時の診断で映像/音声を特定するため。不明ならnull) */
+    val streamItag: Int? = null,
+    /** 分離型音声のitag (403時の診断用。不明ならnull) */
+    val audioItag: Int? = null,
 )
 
 fun formatDuration(sec: Long): String {

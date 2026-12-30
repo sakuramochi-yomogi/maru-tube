@@ -16,7 +16,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.dash.DashMediaSource
@@ -414,7 +417,15 @@ class PlayerActivity : Activity() {
             "player",
             "再生開始 ($reason) 方式=${videoDetail.playbackKind} 画質=${videoDetail.streamLabel}" +
                 " host=${DiagLog.hostOf(videoDetail.streamUrl)}" +
-                (videoDetail.audioUrl?.let { " audioHost=${DiagLog.hostOf(it)}" } ?: "") +
+                " itag=${videoDetail.streamItag ?: "不明"}" +
+                " client=${YouTubeRepository.safeQueryParam(videoDetail.streamUrl, "c") ?: "不明"}" +
+                " ua=${YouTubeRepository.userAgentForStreamUrl(videoDetail.streamUrl).second}" +
+                (videoDetail.audioUrl?.let {
+                    " audioHost=${DiagLog.hostOf(it)}" +
+                        " audioItag=${videoDetail.audioItag ?: "不明"}" +
+                        " audioClient=${YouTubeRepository.safeQueryParam(it, "c") ?: "不明"}" +
+                        " audioUa=${YouTubeRepository.userAgentForStreamUrl(it).second}"
+                } ?: "") +
                 " resume=${resumeMs}ms"
         )
         try {
@@ -459,12 +470,26 @@ class PlayerActivity : Activity() {
             .build()
     }
 
-    private fun httpDataSourceFactory(): DefaultHttpDataSource.Factory =
-        DefaultHttpDataSource.Factory()
+    /**
+     * HTTPデータソース。既定UAはExtractor通信と共通だが、リクエストごとに
+     * URLの発行クライアント (c=) に合わせたUAへ差し替える。
+     * googlevideoのURLは発行クライアントに紐付くことがあり、UA不一致で
+     * 403になる場合があるため (0.4実機の初回403対策)。分離型の映像/音声や
+     * HLS/DASHのセグメントで発行クライアントが混ざっても追従できる。
+     */
+    private fun httpDataSourceFactory(): DataSource.Factory {
+        val upstream = DefaultHttpDataSource.Factory()
             .setUserAgent(YouTubeRepository.USER_AGENT)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(30_000)
             .setAllowCrossProtocolRedirects(true)
+        return ResolvingDataSource.Factory(upstream) { spec ->
+            val (userAgent, _) = YouTubeRepository.userAgentForStreamUrl(spec.uri.toString())
+            val headers = spec.httpRequestHeaders.toMutableMap()
+            headers["User-Agent"] = userAgent
+            spec.buildUpon().setHttpRequestHeaders(headers).build()
+        }
+    }
 
     private fun buildMediaSource(videoDetail: VideoDetail): MediaSource {
         val factory = httpDataSourceFactory()
@@ -567,19 +592,31 @@ class PlayerActivity : Activity() {
             prepared = false
             handler.removeCallbacks(progressTicker)
             val cause = error.cause
+            val httpError = findHttpError(error)
+            val httpDetail = httpError?.let { describeHttpError(it) }
             DiagLog.log(
                 "player",
                 "onPlayerError code=${error.errorCode} name=${error.errorCodeName}" +
                     " pos=${lastKnownPositionMs}ms buffered=${bufferedPositionMs}ms" +
                     " buffering=$bufferingPercent%" +
-                    " cause=${cause?.javaClass?.simpleName}: ${safeErrorText(cause?.message)}"
+                    " cause=${cause?.javaClass?.simpleName}: ${safeErrorText(cause?.message)}" +
+                    (httpDetail?.let { " $it" } ?: "")
             )
+            // 403は同じURLを再prepareしても直らないことが実機で確認できているため、
+            // 同じストリームの作り直しを省略して即座に動画情報を取り直す。
+            val is403 = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+                httpError?.responseCode == 403
+            if (is403) {
+                DiagLog.log("player", "403のため同じURLの再試行を省略し動画情報を取り直す")
+            }
             recoverOrError(
                 "プレイヤーエラー (${error.errorCodeName})。${detail?.streamLabel ?: "ストリーム"}を再生できませんでした",
                 "再生: $videoUrl",
                 "${error.javaClass.name} code=${error.errorCode} ${error.errorCodeName}: " +
                     safeErrorText(error.message) +
-                    (cause?.let { " / cause=${it.javaClass.name}: ${safeErrorText(it.message)}" } ?: ""),
+                    (cause?.let { " / cause=${it.javaClass.name}: ${safeErrorText(it.message)}" } ?: "") +
+                    (httpDetail?.let { " / $it" } ?: ""),
+                forceRefetch = is403,
             )
         }
     }
@@ -588,12 +625,59 @@ class PlayerActivity : Activity() {
     private fun safeErrorText(text: String?): String =
         (text ?: "").replace(Regex("https?://\\S+"), "<URL省略>").take(300)
 
+    /** 例外チェーンからHTTPステータス異常を探す。 */
+    private fun findHttpError(
+        error: Throwable,
+    ): HttpDataSource.InvalidResponseCodeException? {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 10) {
+            if (current is HttpDataSource.InvalidResponseCodeException) return current
+            current = current.cause
+            depth++
+        }
+        return null
+    }
+
+    /**
+     * HTTPエラーの発生ストリームを診断用に要約する。
+     * URL全体やトークンは出さず、ホスト名と安全なクエリ (c/itag/mime/source) だけ。
+     * itagが選択済みストリームと一致すれば映像/音声のどちらかも示す。
+     */
+    private fun describeHttpError(
+        httpError: HttpDataSource.InvalidResponseCodeException,
+    ): String {
+        val uri = httpError.dataSpec.uri
+        val url = uri.toString()
+        val itag = YouTubeRepository.safeQueryParam(url, "itag")?.toIntOrNull()
+        val role = when {
+            itag != null && itag == detail?.audioItag -> "音声"
+            itag != null && itag == detail?.streamItag ->
+                if (detail?.playbackKind == PlaybackKind.MERGED) "映像" else "主ストリーム"
+            else -> "不明"
+        }
+        return "httpError status=${httpError.responseCode} role=$role" +
+            " itag=${itag ?: "不明"}" +
+            " client=${YouTubeRepository.safeQueryParam(url, "c") ?: "不明"}" +
+            " ua=${YouTubeRepository.userAgentForStreamUrl(url).second}" +
+            " host=${DiagLog.hostOf(url)}" +
+            " mime=${YouTubeRepository.safeQueryParam(url, "mime") ?: "不明"}" +
+            " source=${YouTubeRepository.safeQueryParam(url, "source") ?: "不明"}"
+    }
+
     /**
      * 停滞・エラー時の自動復旧 (最大2回):
-     * 1回目=同じストリームで作り直して同じ位置から、2回目=動画情報を取り直して新URLで再開。
+     * 通常は1回目=同じストリームで作り直して同じ位置から、
+     * 2回目=動画情報を取り直して新URLで再開。
+     * 403 (forceRefetch) は同じURLで直らないため、回数によらず即取り直す。
      * それでも駄目ならエラー表示 (コピー可能)。
      */
-    private fun recoverOrError(summary: String, operation: String, errorDetail: String? = null) {
+    private fun recoverOrError(
+        summary: String,
+        operation: String,
+        errorDetail: String? = null,
+        forceRefetch: Boolean = false,
+    ) {
         if (isFinishing || isDestroyed) return
         if (recoveryAttempts >= 2) {
             DiagLog.log("player", "自動復旧上限 (2回) 到達 -> エラー表示")
@@ -611,7 +695,7 @@ class PlayerActivity : Activity() {
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
         val currentDetail = detail
-        if (recoveryAttempts == 1 && currentDetail != null && surfaceReady) {
+        if (!forceRefetch && recoveryAttempts == 1 && currentDetail != null && surfaceReady) {
             startPlayback(currentDetail, resumeMs, "復旧1: 同じストリームで作り直し")
         } else {
             // URL期限切れ等を想定して取り直す (surfaceが無い場合もこちら)

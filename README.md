@@ -5,7 +5,7 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 画面と再生は自前実装。Googleアカウント・APIキー不要。
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.4 (Media3 ExoPlayer移行+ストリーム選択改善)
+- 現在の版: 0.4.1 (初回403対策)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
 ## できること (0.1〜)
@@ -18,7 +18,7 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   (版・端末情報・直近200件の診断ログ全文)
 - 丸画面: 音声検索 (SpeechRecognizer)、検索結果カルーセル
   (中央1件大きく円形サムネイル+上下に前後候補、上下フリック/タップで送る、中央タップで再生)
-- プレイヤー (0.4): Media3 ExoPlayer + SurfaceView。ストリーム選択は
+- プレイヤー (0.4〜): Media3 ExoPlayer + SurfaceView。ストリーム選択は
   ライブ=HLS → 一体型URL (720p以下で最大) → 分離型 (映像720p上限・H.264優先
   +音声AAC/m4a優先を `MergingMediaSource` で合体) → DASH → HLS。
   選んだ方式と画質 (例: 「720p 分離型」) を画面と診断ログに表示。
@@ -34,8 +34,13 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   診断行タップで全文コピー可能。
 - 再生が途中で止まった場合: buffering%+先読み秒数表示、WakeLock、
   停滞検知 (位置も先読みも10秒進まない) とエラー時の自動復旧を最大2回
-  (同じストリームで作り直し→動画情報取り直し) 試行し、段階を画面とログに出す。
+  (同じストリームで作り直し→動画情報取り直し。403の場合は同じURLの
+  再試行を省略して即取り直し) 試行し、段階を画面とログに出す。
   バッファは最小30秒/最大120秒、開始2.5秒・再バッファ後5秒で再開。
+- ストリーム取得時のUser-Agent (0.4.1): URLの発行クライアント (`c=`) に合わせ、
+  VISIONOS発行ならExtractorと同じVisionOS用UA、それ以外は既定UAを使う
+  (UA不一致による403対策)。HTTPエラー時は発生ストリーム
+  (映像/音声・itag・発行クライアント・UA種別) を診断ログに残す。
 - 動画情報取得時 (0.4) はストリーム在庫 (一体型/分離映像/音声の件数と
   形式・解像度・deliveryMethod・コーデック・itag・直接URL可否の内訳) を
   診断ログへ記録する (URLやトークンは記録しない)。
@@ -43,8 +48,9 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 ## 制限 (正直なところ)
 
 - 再生エンジンは Media3 ExoPlayer 1.11.2 + `SurfaceView` (media3-uiは未使用)。
-  一体型/分離型/DASH/HLSに対応するが、実機でどの方式が返り安定再生できるかは
-  0.4の実機確認待ち。SABR等で直接URLが返らない動画はDASH/HLSフォールバックになる。
+  一体型/分離型/DASH/HLSに対応。0.4実機では720p分離型で停滞なく再生できたが、
+  初回403が出たため0.4.1でUA合わせと即再取得を入れた (実効は実機確認待ち)。
+  SABR等で直接URLが返らない動画はDASH/HLSフォールバックになる。
 - オーディオフォーカスは未申請 (まるチャームとの競合対策は合体時に検討)。
   まるチャームの音声と重なる可能性がある。
 - 年齢制限・地域制限・bot判定 (reCAPTCHA/429) の動画は再生できない場合がある。
@@ -69,7 +75,7 @@ JAVA_HOME=~/workspace/tools/jdk \
 ANDROID_HOME=~/workspace/tools/android-sdk \
 KOTLINC_HOME=~/workspace/tools/kotlinc-2.5.0/kotlinc \
 ./build-manual.sh
-# -> app/build/outputs/apk/maru-tube-0.4.apk と ../maru-tube-0.4.apk
+# -> app/build/outputs/apk/maru-tube-0.4.1.apk と ../maru-tube-0.4.1.apk
 ```
 
 署名鍵 `maru-tube.keystore` はこのアプリ専用で、全バージョン共通。
