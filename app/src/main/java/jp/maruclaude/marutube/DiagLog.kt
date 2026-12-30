@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -43,6 +44,8 @@ object DiagLog {
         val line = "${timeFormat.format(Date())} [$tag] $clean"
         lines.addLast(line)
         while (lines.size > MAX_LINES) lines.removeFirst()
+        // CI/開発時の確認用。URLやトークンは記録しない方針はlogcatでも同じ。
+        runCatching { Log.i("MaruTubeDiag", line) }
         runCatching {
             val f = file ?: return
             if (lines.size >= MAX_LINES) {

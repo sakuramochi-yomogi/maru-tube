@@ -3,7 +3,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- 再生中のCPUスリープ防止 (MediaPlayer.setWakeMode用、0.3) -->
+    <!-- Media3 AARのManifest相当 (手動ビルドでは自動マージされないため明記) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 再生中のCPU/ネットワークスリープ防止 (ExoPlayer WAKE_MODE_NETWORK用) -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <queries>

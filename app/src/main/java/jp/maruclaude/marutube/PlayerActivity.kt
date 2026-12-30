@@ -6,13 +6,24 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import android.os.SystemClock
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -30,10 +41,10 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 
 /**
- * プレイヤー: Android標準 MediaPlayer + SurfaceView、一体型ストリーム再生。
- * フィット表示 (横幅いっぱい、上下はぼかし背景+タイトル)、縁の進捗アークで表示/シーク。
- * 0.3で診断ログ・buffering表示・停滞検知と自動復旧 (最大2回) を追加。
- * 720p分離型のMedia3移行は後ろ倒し (設計書の0.3予定から変更)。
+ * プレイヤー: Media3 ExoPlayer + SurfaceView (0.4でMediaPlayerから移行)。
+ * 一体型/分離型(映像+音声合体)/DASH/HLSを再生。フィット表示
+ * (横幅いっぱい、上下はぼかし背景+タイトル)、縁の進捗アークで表示/シーク。
+ * 診断ログ・buffering表示・停滞検知と自動復旧 (最大2回) は0.3から継続。
  */
 class PlayerActivity : Activity() {
 
@@ -59,22 +70,24 @@ class PlayerActivity : Activity() {
     private lateinit var errorLabel: TextView
     private var lastErrorReport: String? = null
 
-    private var player: MediaPlayer? = null
+    private var player: ExoPlayer? = null
     private var detail: VideoDetail? = null
     private var videoUrl: String = ""
     private var prepared = false
     private var wasPlayingBeforePause = false
     private var surfaceReady = false
-    private var pendingStreamUrl: String? = null
-    private var pendingResumeMs = 0
-    private var currentStreamUrl: String? = null
+    private var pendingDetail: VideoDetail? = null
+    private var pendingResumeMs = 0L
     private var bufferingPercent = 0
+    private var bufferedPositionMs = 0L
+    private var playbackState = Player.STATE_IDLE
     private var userPaused = false
     private var completed = false
     /** 自動復旧の回数 (手動の再試行でリセット)。最大2回。 */
     private var recoveryAttempts = 0
-    private var lastKnownPositionMs = 0
+    private var lastKnownPositionMs = 0L
     private var lastProgressAtMs = 0L
+    private var lastBufferedProgressAtMs = 0L
     private var heartbeatCount = 0
 
     private val handler = Handler(Looper.getMainLooper())
@@ -122,8 +135,8 @@ class PlayerActivity : Activity() {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 surfaceReady = true
                 DiagLog.log("player", "surface生成")
-                player?.setSurface(holder.surface)
-                pendingStreamUrl?.let { startPlayback(it, pendingResumeMs, "surface生成後") }
+                player?.setVideoSurfaceView(surfaceView)
+                pendingDetail?.let { startPlayback(it, pendingResumeMs, "surface生成後") }
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
@@ -132,7 +145,7 @@ class PlayerActivity : Activity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surfaceReady = false
                 DiagLog.log("player", "surface破棄 pos=${lastKnownPositionMs}ms")
-                runCatching { player?.setSurface(null) }
+                runCatching { player?.clearVideoSurfaceView(surfaceView) }
             }
         })
         container.addView(
@@ -298,9 +311,9 @@ class PlayerActivity : Activity() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 val p = player ?: return true
                 if (!prepared) return true
-                val deltaMs = if (e.x < container.width / 2f) -10_000 else 10_000
+                val deltaMs = if (e.x < container.width / 2f) -10_000L else 10_000L
                 val target = (p.currentPosition + deltaMs)
-                    .coerceIn(0, if (p.duration > 0) p.duration else Int.MAX_VALUE)
+                    .coerceIn(0L, if (p.duration > 0) p.duration else Long.MAX_VALUE)
                 p.seekTo(target)
                 lastProgressAtMs = SystemClock.elapsedRealtime()
                 DiagLog.log("player", "シーク ${deltaMs}ms -> ${target}ms")
@@ -341,13 +354,13 @@ class PlayerActivity : Activity() {
         if (!prepared || p.duration <= 0) return
         var fraction = (atan2(dx.toDouble(), -dy.toDouble()) / (2 * Math.PI)).toFloat()
         if (fraction < 0) fraction += 1f
-        p.seekTo((fraction * p.duration).toInt())
+        p.seekTo((fraction * p.duration).toLong())
         lastProgressAtMs = SystemClock.elapsedRealtime()
         arcView.fraction = fraction
         updateTimeLabel()
     }
 
-    private fun loadDetail(manual: Boolean = false, resumeMs: Int = 0) {
+    private fun loadDetail(manual: Boolean = false, resumeMs: Long = 0L) {
         if (manual) recoveryAttempts = 0
         loadingLabel.text = if (recoveryAttempts > 0) {
             "再接続中… (${recoveryAttempts}/2)"
@@ -373,132 +386,218 @@ class PlayerActivity : Activity() {
                 if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
             }
             if (surfaceReady) {
-                startPlayback(result.streamUrl, resumeMs, "情報取得後")
+                startPlayback(result, resumeMs, "情報取得後")
             } else {
-                pendingStreamUrl = result.streamUrl
+                pendingDetail = result
                 pendingResumeMs = resumeMs
                 DiagLog.log("player", "surface待ちのため再生保留")
             }
         }
     }
 
-    private fun startPlayback(streamUrl: String, resumeMs: Int = 0, reason: String = "") {
-        pendingStreamUrl = null
-        pendingResumeMs = 0
-        currentStreamUrl = streamUrl
+    private fun startPlayback(videoDetail: VideoDetail, resumeMs: Long = 0L, reason: String = "") {
+        pendingDetail = null
+        pendingResumeMs = 0L
+        detail = videoDetail
         releasePlayer()
         prepared = false
         completed = false
         userPaused = false
         bufferingPercent = 0
+        bufferedPositionMs = resumeMs
+        playbackState = Player.STATE_IDLE
         lastKnownPositionMs = resumeMs
-        lastProgressAtMs = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        lastProgressAtMs = now
+        lastBufferedProgressAtMs = now
         DiagLog.log(
             "player",
-            "再生開始 ($reason) host=${DiagLog.hostOf(streamUrl)} resume=${resumeMs}ms"
+            "再生開始 ($reason) 方式=${videoDetail.playbackKind} 画質=${videoDetail.streamLabel}" +
+                " host=${DiagLog.hostOf(videoDetail.streamUrl)}" +
+                (videoDetail.audioUrl?.let { " audioHost=${DiagLog.hostOf(it)}" } ?: "") +
+                " resume=${resumeMs}ms"
         )
-        val mp = MediaPlayer()
-        player = mp
         try {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build()
-            )
-            // 画面消灯・CPUスリープで止まらないようWakeLock (要WAKE_LOCK権限)
-            runCatching {
-                mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-            }.onFailure {
-                DiagLog.log("player", "setWakeMode失敗 ${it.javaClass.simpleName}: ${it.message}")
-            }
-            if (surfaceReady) mp.setSurface(surfaceView.holder.surface)
-            mp.setDataSource(streamUrl)
-            mp.setOnBufferingUpdateListener { _, percent ->
-                if (percent != bufferingPercent) {
-                    bufferingPercent = percent
-                    updateBufferingLabel()
-                }
-            }
-            mp.setOnInfoListener { _, what, extra ->
-                DiagLog.log("player", "onInfo what=$what extra=$extra pos=${lastKnownPositionMs}ms")
-                when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> showBuffering(true)
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> showBuffering(false)
-                }
-                true
-            }
-            mp.setOnPreparedListener { preparedPlayer ->
-                runCatching {
-                    prepared = true
-                    loadingView.visibility = View.GONE
-                    showBuffering(false)
-                    fitSurface(preparedPlayer.videoWidth, preparedPlayer.videoHeight)
-                    if (resumeMs > 0) preparedPlayer.seekTo(resumeMs)
-                    preparedPlayer.start()
-                    lastProgressAtMs = SystemClock.elapsedRealtime()
-                    DiagLog.log(
-                        "player",
-                        "prepared ${preparedPlayer.videoWidth}x${preparedPlayer.videoHeight}" +
-                            " duration=${preparedPlayer.duration}ms resume=${resumeMs}ms"
-                    )
-                    flashIcon("▶")
-                    handler.removeCallbacks(progressTicker)
-                    handler.post(progressTicker)
-                }.onFailure { e ->
-                    DiagLog.log("player", "prepared時例外 ${e.javaClass.simpleName}: ${e.message}")
-                    recoverOrError(
-                        "再生開始に失敗: ${e.javaClass.simpleName} ${e.message}",
-                        "再生開始: $videoUrl",
-                        "${e.javaClass.name}: ${e.message}",
-                    )
-                }
-            }
-            mp.setOnVideoSizeChangedListener { _, w, h ->
-                DiagLog.log("player", "動画サイズ ${w}x${h}")
-                fitSurface(w, h)
-            }
-            mp.setOnCompletionListener {
-                completed = true
-                DiagLog.log("player", "再生完了 pos=${lastKnownPositionMs}ms")
-                flashIcon("⏹")
-                updateProgress()
-            }
-            mp.setOnErrorListener { _, what, extra ->
-                prepared = false
-                handler.removeCallbacks(progressTicker)
-                DiagLog.log(
-                    "player",
-                    "onError what=$what extra=$extra pos=${lastKnownPositionMs}ms" +
-                        " buffering=$bufferingPercent%"
-                )
-                recoverOrError(
-                    "プレイヤーエラー (what=$what, extra=$extra)。一体型ストリームを再生できませんでした",
-                    "再生: $videoUrl",
-                )
-                true
-            }
-            mp.prepareAsync()
+            val exoPlayer = buildPlayer()
+            player = exoPlayer
+            exoPlayer.addListener(playerListener)
+            if (surfaceReady) exoPlayer.setVideoSurfaceView(surfaceView)
+            exoPlayer.setMediaSource(buildMediaSource(videoDetail), resumeMs)
+            exoPlayer.playWhenReady = true
+            exoPlayer.prepare()
+            handler.removeCallbacks(progressTicker)
+            handler.post(progressTicker)
         } catch (e: Throwable) {
-            DiagLog.log("player", "再生開始例外 ${e.javaClass.simpleName}: ${e.message}")
+            DiagLog.log("player", "再生開始例外 ${e.javaClass.simpleName}: ${safeErrorText(e.message)}")
             recoverOrError(
-                "再生開始に失敗: ${e.javaClass.simpleName} ${e.message}",
+                "再生開始に失敗: ${e.javaClass.simpleName} ${safeErrorText(e.message)}",
                 "再生開始: $videoUrl",
-                "${e.javaClass.name}: ${e.message}",
+                "${e.javaClass.name}: ${safeErrorText(e.message)}",
             )
         }
     }
 
+    private fun buildPlayer(): ExoPlayer {
+        // 丸画面は短時間の視聴が中心だが、0.3のHLS細切れ再生を繰り返さないよう
+        // 先読みを厚めにする。最小30秒/最大120秒まで溜め、開始は2.5秒、
+        // 再バッファ後は5秒溜まってから再開して「止まる→すぐ再開→止まる」を避ける。
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(30_000, 120_000, 2_500, 5_000)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        return ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
+            // まるチャームとの競合対策 (オーディオフォーカス) は合体時に検討するため、
+            // 現時点では自動取得させない (0.3までの挙動を維持)。
+            .setAudioAttributes(audioAttributes, false)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+    }
+
+    private fun httpDataSourceFactory(): DefaultHttpDataSource.Factory =
+        DefaultHttpDataSource.Factory()
+            .setUserAgent(YouTubeRepository.USER_AGENT)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+            .setAllowCrossProtocolRedirects(true)
+
+    private fun buildMediaSource(videoDetail: VideoDetail): MediaSource {
+        val factory = httpDataSourceFactory()
+        fun mediaItem(url: String, mimeType: String?): MediaItem =
+            MediaItem.Builder()
+                .setUri(url)
+                .apply { if (!mimeType.isNullOrBlank()) setMimeType(mimeType) }
+                .build()
+        return when (videoDetail.playbackKind) {
+            PlaybackKind.PROGRESSIVE -> ProgressiveMediaSource.Factory(factory)
+                .createMediaSource(mediaItem(videoDetail.streamUrl, videoDetail.streamMimeType))
+            PlaybackKind.MERGED -> {
+                val videoSource = ProgressiveMediaSource.Factory(factory)
+                    .createMediaSource(mediaItem(videoDetail.streamUrl, videoDetail.streamMimeType))
+                val audioUrl = videoDetail.audioUrl
+                    ?: throw IllegalStateException("分離型ですが音声URLがありません")
+                val audioSource = ProgressiveMediaSource.Factory(factory)
+                    .createMediaSource(mediaItem(audioUrl, videoDetail.audioMimeType))
+                MergingMediaSource(videoSource, audioSource)
+            }
+            PlaybackKind.DASH -> DashMediaSource.Factory(factory)
+                .createMediaSource(mediaItem(videoDetail.streamUrl, "application/dash+xml"))
+            PlaybackKind.HLS -> HlsMediaSource.Factory(factory)
+                .createMediaSource(mediaItem(videoDetail.streamUrl, "application/x-mpegURL"))
+        }
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(state: Int) {
+            playbackState = state
+            val stateName = when (state) {
+                Player.STATE_IDLE -> "IDLE"
+                Player.STATE_BUFFERING -> "BUFFERING"
+                Player.STATE_READY -> "READY"
+                Player.STATE_ENDED -> "ENDED"
+                else -> state.toString()
+            }
+            DiagLog.log(
+                "player",
+                "状態=$stateName pos=${lastKnownPositionMs}ms buffered=${bufferedPositionMs}ms" +
+                    " buffering=$bufferingPercent%"
+            )
+            when (state) {
+                Player.STATE_BUFFERING -> {
+                    showBuffering(true)
+                    updateBufferingLabel()
+                }
+                Player.STATE_READY -> {
+                    val firstReady = !prepared
+                    prepared = true
+                    loadingView.visibility = View.GONE
+                    if (player?.isPlaying == true) showBuffering(false)
+                    lastProgressAtMs = SystemClock.elapsedRealtime()
+                    lastBufferedProgressAtMs = lastProgressAtMs
+                    if (firstReady) {
+                        detail?.let { fitSurface(it.width, it.height) }
+                        flashIcon("▶")
+                    }
+                    updateProgress()
+                }
+                Player.STATE_ENDED -> {
+                    completed = true
+                    showBuffering(false)
+                    DiagLog.log("player", "再生完了 pos=${lastKnownPositionMs}ms")
+                    flashIcon("⏹")
+                    updateProgress()
+                }
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            DiagLog.log("player", "isPlaying=$isPlaying pos=${lastKnownPositionMs}ms")
+            if (isPlaying) {
+                showBuffering(false)
+                lastProgressAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+
+        override fun onIsLoadingChanged(isLoading: Boolean) {
+            DiagLog.log(
+                "player",
+                "isLoading=$isLoading buffered=${bufferedPositionMs}ms buffering=$bufferingPercent%"
+            )
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            DiagLog.log(
+                "player",
+                "動画サイズ ${videoSize.width}x${videoSize.height}" +
+                    " ratio=${videoSize.pixelWidthHeightRatio}"
+            )
+            fitSurface(videoSize.width, videoSize.height)
+        }
+
+        override fun onRenderedFirstFrame() {
+            DiagLog.log("player", "最初のフレーム描画 pos=${lastKnownPositionMs}ms")
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            prepared = false
+            handler.removeCallbacks(progressTicker)
+            val cause = error.cause
+            DiagLog.log(
+                "player",
+                "onPlayerError code=${error.errorCode} name=${error.errorCodeName}" +
+                    " pos=${lastKnownPositionMs}ms buffered=${bufferedPositionMs}ms" +
+                    " buffering=$bufferingPercent%" +
+                    " cause=${cause?.javaClass?.simpleName}: ${safeErrorText(cause?.message)}"
+            )
+            recoverOrError(
+                "プレイヤーエラー (${error.errorCodeName})。${detail?.streamLabel ?: "ストリーム"}を再生できませんでした",
+                "再生: $videoUrl",
+                "${error.javaClass.name} code=${error.errorCode} ${error.errorCodeName}: " +
+                    safeErrorText(error.message) +
+                    (cause?.let { " / cause=${it.javaClass.name}: ${safeErrorText(it.message)}" } ?: ""),
+            )
+        }
+    }
+
+    /** エラー文にストリームURL/トークンが混ざらないようURLを伏せる。 */
+    private fun safeErrorText(text: String?): String =
+        (text ?: "").replace(Regex("https?://\\S+"), "<URL省略>").take(300)
+
     /**
      * 停滞・エラー時の自動復旧 (最大2回):
-     * 1回目=同じURLで再prepareして同じ位置から、2回目=動画情報を取り直して新URLで再開。
+     * 1回目=同じストリームで作り直して同じ位置から、2回目=動画情報を取り直して新URLで再開。
      * それでも駄目ならエラー表示 (コピー可能)。
      */
-    private fun recoverOrError(summary: String, operation: String, detail: String? = null) {
+    private fun recoverOrError(summary: String, operation: String, errorDetail: String? = null) {
         if (isFinishing || isDestroyed) return
         if (recoveryAttempts >= 2) {
             DiagLog.log("player", "自動復旧上限 (2回) 到達 -> エラー表示")
-            showError(summary, operation, detail)
+            showError(summary, operation, errorDetail)
             return
         }
         recoveryAttempts++
@@ -511,17 +610,23 @@ class PlayerActivity : Activity() {
         loadingLabel.text = "再接続中… (${recoveryAttempts}/2)"
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
-        if (recoveryAttempts == 1 && currentStreamUrl != null && surfaceReady) {
-            startPlayback(currentStreamUrl!!, resumeMs, "復旧1: 同じURLで再prepare")
+        val currentDetail = detail
+        if (recoveryAttempts == 1 && currentDetail != null && surfaceReady) {
+            startPlayback(currentDetail, resumeMs, "復旧1: 同じストリームで作り直し")
         } else {
             // URL期限切れ等を想定して取り直す (surfaceが無い場合もこちら)
             loadDetail(manual = false, resumeMs = resumeMs)
         }
     }
 
+    private fun bufferingText(): String {
+        val aheadSec = ((bufferedPositionMs - lastKnownPositionMs).coerceAtLeast(0L)) / 1000
+        return "読み込み中… ${bufferingPercent}% (先読み${aheadSec}秒)"
+    }
+
     private fun showBuffering(show: Boolean, text: String? = null) {
         if (show) {
-            bufferingLabel.text = text ?: "読み込み中… $bufferingPercent%"
+            bufferingLabel.text = text ?: bufferingText()
             bufferingLabel.visibility = View.VISIBLE
             bufferingLabel.bringToFront()
         } else {
@@ -533,12 +638,12 @@ class PlayerActivity : Activity() {
         if (bufferingLabel.visibility == View.VISIBLE &&
             !bufferingLabel.text.startsWith("再接続中")
         ) {
-            bufferingLabel.text = "読み込み中… $bufferingPercent%"
+            bufferingLabel.text = bufferingText()
         }
         if (::loadingLabel.isInitialized && loadingView.visibility == View.VISIBLE &&
             !loadingLabel.text.startsWith("再接続中")
         ) {
-            loadingLabel.text = "読み込み中… $bufferingPercent%"
+            loadingLabel.text = bufferingText()
         }
     }
 
@@ -563,15 +668,21 @@ class PlayerActivity : Activity() {
 
     private fun togglePlayPause() {
         val p = player ?: return
-        if (!prepared) return
+        if (!prepared && playbackState != Player.STATE_BUFFERING &&
+            playbackState != Player.STATE_ENDED
+        ) return
         runCatching {
-            if (p.isPlaying) {
+            if (p.isPlaying || p.playWhenReady) {
                 p.pause()
                 userPaused = true
                 DiagLog.log("player", "一時停止 pos=${p.currentPosition}ms")
                 flashIcon("⏸")
             } else {
-                p.start()
+                if (playbackState == Player.STATE_ENDED) {
+                    p.seekTo(0L)
+                    completed = false
+                }
+                p.play()
                 userPaused = false
                 lastProgressAtMs = SystemClock.elapsedRealtime()
                 DiagLog.log("player", "再生再開 pos=${p.currentPosition}ms")
@@ -592,36 +703,52 @@ class PlayerActivity : Activity() {
     private fun updateProgress() {
         val p = player ?: return
         runCatching {
-            if (prepared && p.duration > 0) {
-                arcView.fraction = p.currentPosition.toFloat() / p.duration
+            val durationMs = p.duration
+            val pos = p.currentPosition.coerceAtLeast(0L)
+            bufferedPositionMs = p.bufferedPosition.coerceAtLeast(0L)
+            val newBufferingPercent = p.bufferedPercentage.coerceIn(0, 100)
+            if (newBufferingPercent != bufferingPercent) {
+                bufferingPercent = newBufferingPercent
+                updateBufferingLabel()
+            }
+            if (durationMs > 0) {
+                arcView.fraction = pos.toFloat() / durationMs
             }
             updateTimeLabel()
-            if (!prepared) return@runCatching
-            val pos = p.currentPosition
             val now = SystemClock.elapsedRealtime()
             if (pos > lastKnownPositionMs + 300) {
                 lastProgressAtMs = now
             }
+            if (bufferedPositionMs > pos + 1_000) {
+                lastBufferedProgressAtMs = now
+            }
             lastKnownPositionMs = pos
-            // 10秒ごとのハートビート (位置/長さ/buffering) を診断ログへ
+            // 10秒ごとのハートビート (位置/長さ/先読み/状態) を診断ログへ
             heartbeatCount++
             if (heartbeatCount % 20 == 0) {
                 DiagLog.log(
                     "player",
-                    "再生中 pos=${pos}ms duration=${p.duration}ms" +
-                        " buffering=$bufferingPercent% playing=${p.isPlaying}"
+                    "再生中 pos=${pos}ms duration=${durationMs}ms" +
+                        " buffered=${bufferedPositionMs}ms buffering=$bufferingPercent%" +
+                        " state=$playbackState playing=${p.isPlaying} playWhenReady=${p.playWhenReady}"
                 )
             }
-            // 停滞検知: 再生中のはずなのに10秒位置が進まなければ自動復旧
-            val nearEnd = p.duration > 0 && pos >= p.duration - 2_000
-            if (p.isPlaying && !userPaused && !completed && !nearEnd &&
-                now - lastProgressAtMs > 10_000
+            // 停滞検知: 再生したい状態なのに位置も先読みも10秒進まなければ自動復旧。
+            // 先読みが育っている間は待つ (ExoPlayerのバッファ回復を邪魔しない)。
+            val nearEnd = durationMs > 0 && pos >= durationMs - 2_000
+            if (p.playWhenReady && !userPaused && !completed && !nearEnd &&
+                playbackState != Player.STATE_IDLE && playbackState != Player.STATE_ENDED &&
+                now - lastProgressAtMs > 10_000 &&
+                now - lastBufferedProgressAtMs > 10_000
             ) {
                 DiagLog.log(
                     "player",
-                    "停滞検知 pos=${pos}ms buffering=$bufferingPercent% (10秒進んでいない)"
+                    "停滞検知 pos=${pos}ms buffered=${bufferedPositionMs}ms" +
+                        " buffering=$bufferingPercent% state=$playbackState" +
+                        " (10秒進んでいない)"
                 )
                 lastProgressAtMs = now
+                lastBufferedProgressAtMs = now
                 recoverOrError(
                     "再生が止まったため再接続を試みました",
                     "停滞検知: $videoUrl",
@@ -671,7 +798,7 @@ class PlayerActivity : Activity() {
         Ui.fullscreen(this)
         DiagLog.log("player", "onResume ${DiagLog.displayInfo(this)}")
         if (wasPlayingBeforePause && prepared) {
-            runCatching { player?.start() }
+            runCatching { player?.play() }
             lastProgressAtMs = SystemClock.elapsedRealtime()
             handler.post(progressTicker)
         }
@@ -686,11 +813,14 @@ class PlayerActivity : Activity() {
 
     private fun releasePlayer() {
         player?.let {
+            runCatching { it.removeListener(playerListener) }
+            runCatching { it.clearVideoSurfaceView(surfaceView) }
             runCatching { it.stop() }
             it.release()
         }
         player = null
         prepared = false
+        playbackState = Player.STATE_IDLE
     }
 }
 

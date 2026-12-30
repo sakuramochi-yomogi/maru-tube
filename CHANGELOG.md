@@ -1,5 +1,55 @@
 # まるチューブ バージョン履歴
 
+## 0.4 (2026-12-30) Media3 ExoPlayer移行+ストリーム選択改善
+
+### 実機0.3の結果 (2026-12-30)
+- サブディスプレイ表示成功 (RoundActivity/PlayerActivityともdisplayId=2、
+  466x466)。検索結果カルーセル、音声検索、丸画面プレイヤー起動OK。
+- 再生は「止まる、待つと再生、止まる」。診断ログでは一体型ではなく
+  HLS (manifest.googlevideo.com、426x240、約27分の動画) が選ばれ、
+  buffering 1〜3%、約14秒付近でBUFFERING_START→停滞検知→自動復旧を繰り返した。
+- 原因は複合: (a) 一体型フィルタ (`isUrl && deliveryMethod==PROGRESSIVE_HTTP`)
+  に当たる候補が選ばれていなかった、(b) Android標準MediaPlayerの
+  HLS再生が弱くバッファが育たなかった。
+
+### 変更
+- ストリーム在庫の診断記録: 動画情報取得時に一体型/分離映像/音声の件数と、
+  形式・解像度・deliveryMethod・コーデック・itag・直接URL可否の内訳、
+  DASH/HLS有無を診断ログへ記録 (URLやトークンは記録しない)。
+  診断ログはlogcat (`MaruTubeDiag`) にも出す。
+- ストリーム選択の見直し: ライブ=HLS → 一体型URL (deliveryMethod条件を緩め、
+  直接開けるURLを対象。720p以下で最大の高さ、MP4/AVC優先) →
+  分離型 (映像720p上限・H.264優先、音声は原音トラック・AAC/m4a優先) →
+  DASH → HLS (最後のフォールバック)。SABR等でURLでないもの、
+  TORRENT/SS/HLS配信、.mpd/.m3u8 URLは直接再生候補から除外し、
+  判断材料は在庫ログに残す。選んだ方式と画質を診断ログと
+  プレイヤーのメタ表示に出す (例: 「720p 分離型」「360p 一体型」「HLS」)。
+- Media3 ExoPlayer 1.11.2へ移行 (MediaPlayer依存コードは置き換え)。
+  依存AARはGoogle Mavenから取得して `deps/` に固定
+  (exoplayer/hls/dash/common/container/datasource/decoder/extractor/database
+  + annotation-experimental/exifinterface、推移的JARはGuava等。media3-uiは未使用)。
+  既存SurfaceViewへ接続し、分離型は `MergingMediaSource` で合体再生。
+  手動ビルドでAARの `classes.jar`・`res`・`assets`・`jni`・`libs/*.jar` を
+  展開同梱し、JAR/AAR内非クラスリソース、Media3 dex/リソース
+  (`exo_download_*`) の含有をビルド時に確認。AAR Manifest相当の
+  `ACCESS_NETWORK_STATE` をアプリManifestへ追加。
+- バッファ設定: `DefaultLoadControl` で最小30秒/最大120秒、
+  再生開始2.5秒・再バッファ後5秒。buffering表示は%+先読み秒数。
+  診断ログはSTATE_READY/BUFFERING/ENDED、isPlaying/isLoading、
+  エラーコード名、動画サイズ、最初のフレーム、位置ハートビートを記録。
+  停滞検知は位置も先読みも10秒進まない場合に自動復旧 (最大2回、位置保持)。
+  オーディオフォーカスは現時点では申請しない (まるチャーム合体時に検討)。
+- versionName 0.4 / versionCode 5。同じapplicationId・同じ署名鍵。
+
+### 検証
+- ローカルビルド成功、`apksigner verify` OK (証明書は0.3と同一)、
+  `aapt2 dump badging` (versionCode 5 / versionName 0.4)、
+  APK内リソース (publicsuffixes.gz、META-INF/services、Media3リソース) と
+  dex (ExoPlayer/MergingMediaSource/HlsMediaSource/DashMediaSource) 含有確認済み。
+- APKサイズ: 0.3の2,895,455 bytesから0.4は5,615,721 bytes
+  (+2,720,266 bytes、Media3+Guava等の追加による)。
+- エミュレータCIと実機での再生確認は結果を追記する。
+
 ## 0.3 (2026-12-30) 診断強化+丸画面起動修正+再生停止対策
 
 ### 実機0.2.1の結果 (2026-12-30)

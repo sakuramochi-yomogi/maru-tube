@@ -2,7 +2,7 @@ package jp.maruclaude.marutube
 
 /** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
 object Versions {
-    const val APP = "0.3"
+    const val APP = "0.4"
     const val EXTRACTOR = "v0.27.2"
 }
 
@@ -20,19 +20,38 @@ data class VideoItem(
     val isShort: Boolean = false,
 )
 
+/** 選択された再生方式。プレイヤーはこれでMediaSourceの組み立て方を決める。 */
+enum class PlaybackKind {
+    /** 映像+音声が1本のURL */
+    PROGRESSIVE,
+    /** 映像のみ+音声のみをMergingMediaSourceで合体 */
+    MERGED,
+    /** DASHマニフェスト */
+    DASH,
+    /** HLSマニフェスト (ライブ/最後のフォールバック) */
+    HLS,
+}
+
 data class VideoDetail(
     val url: String,
     val title: String,
     val uploader: String,
     val durationSec: Long,
     val thumbnailUrl: String?,
-    /** 再生用URL (有効期限があるため保存しない) */
+    /** 主再生用URL (一体型/映像のみ/DASH/HLS。有効期限があるため保存しない) */
     val streamUrl: String,
-    /** 例: "360p MP4" / "HLS(ライブ)" */
+    /** 分離型の音声URL。MERGED以外はnull */
+    val audioUrl: String? = null,
+    val playbackKind: PlaybackKind = PlaybackKind.PROGRESSIVE,
+    /** 例: "360p 一体型" / "720p 分離型" / "HLS" */
     val streamLabel: String,
     val width: Int,
     val height: Int,
     val isLive: Boolean,
+    /** 主ストリームのMIMEタイプ (Extractorの形式から。分からなければnull) */
+    val streamMimeType: String? = null,
+    /** 分離型音声のMIMEタイプ */
+    val audioMimeType: String? = null,
 )
 
 fun formatDuration(sec: Long): String {

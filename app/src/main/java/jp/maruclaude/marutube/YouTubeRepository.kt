@@ -29,7 +29,11 @@ import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.Stream
+import org.schabi.newpipe.extractor.stream.VideoStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
@@ -42,6 +46,10 @@ import java.util.concurrent.TimeUnit
  * Extractorの型はこのファイルの外に出さず、自前データ型 (VideoItem / VideoDetail) に変換する。
  */
 object YouTubeRepository {
+
+    /** Extractor通信とExoPlayer再生で共通に使うUser-Agent。 */
+    const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -90,8 +98,10 @@ object YouTubeRepository {
                 onSuccess = {
                     DiagLog.log(
                         "video",
-                        "情報取得成功 画質=${it.streamLabel} ${it.width}x${it.height}" +
-                            " live=${it.isLive} streamHost=${DiagLog.hostOf(it.streamUrl)}"
+                        "情報取得成功 方式=${it.playbackKind} 画質=${it.streamLabel}" +
+                            " ${it.width}x${it.height} live=${it.isLive}" +
+                            " streamHost=${DiagLog.hostOf(it.streamUrl)}" +
+                            (it.audioUrl?.let { a -> " audioHost=${DiagLog.hostOf(a)}" } ?: "")
                     )
                 },
                 onFailure = {
@@ -144,52 +154,285 @@ object YouTubeRepository {
         val isLive = info.streamType == StreamType.LIVE_STREAM ||
             info.streamType == StreamType.AUDIO_LIVE_STREAM ||
             info.streamType == StreamType.POST_LIVE_STREAM
+        logStreamInventory(info, isLive)
 
-        // 一体型 (映像+音声) ストリームから選ぶ: MP4優先、360p目安で最大、無ければ最小の上位。
-        val progressive = info.videoStreams.filter {
-            it.isUrl && !it.url.isNullOrBlank() &&
-                it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
+        // 選択優先順位 (0.4):
+        // ライブはHLS → 一体型URL → 分離型(映像+音声を合体) → DASH → HLS。
+        // 0.3までは deliveryMethod==PROGRESSIVE_HTTP の一体型だけを見ていたため、
+        // それが返らない動画ではHLSに落ちてMediaPlayerで細切れ再生になっていた。
+        // ここでは「URLとして直接開けるか」を主条件にし、除外理由は在庫ログに残す。
+        if (isLive && !info.hlsUrl.isNullOrBlank()) {
+            return detail(info, url, info.hlsUrl, null, PlaybackKind.HLS, "HLS", 0, 0, true)
         }
-        val mp4 = progressive.filter { it.format == MediaFormat.MPEG_4 }
-        val pool = if (mp4.isNotEmpty()) mp4 else progressive
-        val chosen = pool.filter { it.height in 1..360 }.maxByOrNull { it.height }
-            ?: pool.minByOrNull { if (it.height > 0) it.height else Int.MAX_VALUE }
 
-        val streamUrl: String
-        val label: String
-        var width = 0
-        var height = 0
-        if (chosen != null) {
-            streamUrl = chosen.url!!
-            width = chosen.width
-            height = chosen.height
-            val res = chosen.resolution?.takeIf { it.isNotBlank() }
-                ?: if (height > 0) "${height}p" else "一体型"
-            label = "$res ${chosen.format?.name ?: ""}".trim()
-        } else if (!info.hlsUrl.isNullOrBlank()) {
-            // ライブ等で一体型が無い場合のフォールバック (MediaPlayerのHLS再生に賭ける)
-            streamUrl = info.hlsUrl
-            label = "HLS"
-        } else {
-            throw ExtractionException(
-                "再生できる一体型ストリームがありません" +
-                    " (一体型${info.videoStreams.size}件/分離映像${info.videoOnlyStreams.size}件" +
-                    "/音声${info.audioStreams.size}件, 種別=${info.streamType})"
+        chooseMuxed(info.videoStreams)?.let { chosen ->
+            val label = resolutionLabel(chosen) + " 一体型"
+            DiagLog.log(
+                "video",
+                "選択方式=PROGRESSIVE label=$label itag=${chosen.itag}" +
+                    " format=${chosen.format} delivery=${chosen.deliveryMethod}" +
+                    " codec=${chosen.codec ?: "不明"} host=${DiagLog.hostOf(chosen.url)}"
+            )
+            return detail(
+                info, url, chosen.url!!, null, PlaybackKind.PROGRESSIVE, label,
+                chosen.width, chosen.height, isLive, chosen.format?.mimeType, null,
             )
         }
 
-        return VideoDetail(
-            url = info.url ?: url,
-            title = info.name ?: "(タイトルなし)",
-            uploader = info.uploaderName ?: "",
-            durationSec = info.duration,
-            thumbnailUrl = pickThumbnail(info.thumbnails.map { it.url to it.width }),
-            streamUrl = streamUrl,
-            streamLabel = label,
-            width = width,
-            height = height,
-            isLive = isLive,
+        val videoOnly = chooseVideoOnly(info.videoOnlyStreams)
+        val audio = chooseAudio(info.audioStreams)
+        if (videoOnly != null && audio != null) {
+            val label = resolutionLabel(videoOnly) + " 分離型"
+            DiagLog.log(
+                "video",
+                "選択方式=MERGED label=$label videoItag=${videoOnly.itag}" +
+                    " format=${videoOnly.format} delivery=${videoOnly.deliveryMethod}" +
+                    " codec=${videoOnly.codec ?: "不明"} host=${DiagLog.hostOf(videoOnly.url)}" +
+                    " / audioItag=${audio.itag} format=${audio.format}" +
+                    " delivery=${audio.deliveryMethod} codec=${audio.codec ?: "不明"}" +
+                    " bitrate=${audio.averageBitrate} host=${DiagLog.hostOf(audio.url)}"
+            )
+            return detail(
+                info, url, videoOnly.url!!, audio.url!!, PlaybackKind.MERGED, label,
+                videoOnly.width, videoOnly.height, isLive,
+                videoOnly.format?.mimeType, audio.format?.mimeType,
+            )
+        }
+
+        if (!info.dashMpdUrl.isNullOrBlank()) {
+            DiagLog.log(
+                "video",
+                "選択方式=DASH host=${DiagLog.hostOf(info.dashMpdUrl)}" +
+                    " (一体型/分離型の直接URLなし)"
+            )
+            return detail(info, url, info.dashMpdUrl, null, PlaybackKind.DASH, "DASH", 0, 0, isLive)
+        }
+        if (!info.hlsUrl.isNullOrBlank()) {
+            DiagLog.log(
+                "video",
+                "選択方式=HLS host=${DiagLog.hostOf(info.hlsUrl)}" +
+                    " (一体型/分離型/DASHなし。最後のフォールバック)"
+            )
+            return detail(info, url, info.hlsUrl, null, PlaybackKind.HLS, "HLS", 0, 0, isLive)
+        }
+
+        throw ExtractionException(
+            "再生できるストリームがありません" +
+                " (一体型${info.videoStreams.size}件/分離映像${info.videoOnlyStreams.size}件" +
+                "/音声${info.audioStreams.size}件, 種別=${info.streamType})"
         )
+    }
+
+    private fun detail(
+        info: StreamInfo,
+        fallbackUrl: String,
+        streamUrl: String,
+        audioUrl: String?,
+        kind: PlaybackKind,
+        label: String,
+        width: Int,
+        height: Int,
+        isLive: Boolean,
+        streamMimeType: String? = null,
+        audioMimeType: String? = null,
+    ): VideoDetail = VideoDetail(
+        url = info.url ?: fallbackUrl,
+        title = info.name ?: "(タイトルなし)",
+        uploader = info.uploaderName ?: "",
+        durationSec = info.duration,
+        thumbnailUrl = pickThumbnail(info.thumbnails.map { it.url to it.width }),
+        streamUrl = streamUrl,
+        audioUrl = audioUrl,
+        playbackKind = kind,
+        streamLabel = label,
+        width = width,
+        height = height,
+        isLive = isLive,
+        streamMimeType = streamMimeType,
+        audioMimeType = audioMimeType,
+    )
+
+    /**
+     * 直接URLとして開ける候補か。SABRのようにURLではなく内容/マニフェストで
+     * 渡されるもの、TORRENT/SS、プレイリストURL (.mpd/.m3u8) はここでは除外する。
+     * deliveryMethod=DASHでもURL自体がgooglevideoの直接URLなら候補にする
+     * (分離型はExoPlayerのProgressiveMediaSourceで合体再生する)。
+     */
+    private fun isDirectUrl(stream: Stream): Boolean {
+        val url = stream.url ?: return false
+        if (!stream.isUrl || !(url.startsWith("https://") || url.startsWith("http://"))) return false
+        if (stream.deliveryMethod == DeliveryMethod.TORRENT ||
+            stream.deliveryMethod == DeliveryMethod.SS ||
+            stream.deliveryMethod == DeliveryMethod.HLS
+        ) return false
+        val path = url.substringBefore('?').lowercase()
+        return !path.endsWith(".mpd") && !path.endsWith(".m3u8")
+    }
+
+    private fun codecFamily(codec: String?): String {
+        val c = codec?.lowercase().orEmpty()
+        return when {
+            c.startsWith("avc") || c.contains("h264") -> "avc"
+            c.startsWith("vp9") || c.startsWith("vp09") -> "vp9"
+            c.startsWith("av01") || c.contains("av1") -> "av01"
+            c.startsWith("mp4a") || c.contains("aac") -> "aac"
+            c.contains("opus") -> "opus"
+            c.isBlank() -> "不明"
+            else -> c.substringBefore('.')
+        }
+    }
+
+    private fun resolutionLabel(stream: VideoStream): String =
+        if (stream.height > 0) "${stream.height}p"
+        else stream.resolution?.takeIf { it.isNotBlank() } ?: "画質不明"
+
+    /** 一体型: 直接URLで、MP4/WebM/3GPP。720p以下で最大の高さを優先。 */
+    private fun chooseMuxed(streams: List<VideoStream>): VideoStream? {
+        val candidates = streams.filter {
+            isDirectUrl(it) && it.format in setOf(
+                MediaFormat.MPEG_4, MediaFormat.WEBM, MediaFormat.v3GPP,
+            )
+        }
+        if (candidates.isEmpty()) return null
+        fun formatRank(s: VideoStream) = when (s.format) {
+            MediaFormat.MPEG_4 -> 0
+            MediaFormat.WEBM -> 1
+            else -> 2
+        }
+        fun codecRank(s: VideoStream) = when (codecFamily(s.codec)) {
+            "avc" -> 0
+            "vp9" -> 1
+            "av01" -> 2
+            else -> 3
+        }
+        val withinCap = candidates.filter { it.height in 1..720 }
+        return if (withinCap.isNotEmpty()) {
+            withinCap.sortedWith(
+                compareByDescending<VideoStream> { it.height }
+                    .thenBy { formatRank(it) }
+                    .thenBy { codecRank(it) }
+                    .thenByDescending { it.bitrate }
+            ).first()
+        } else {
+            candidates.sortedWith(
+                compareBy<VideoStream> { if (it.height > 0) it.height else Int.MAX_VALUE }
+                    .thenBy { formatRank(it) }
+                    .thenBy { codecRank(it) }
+            ).first()
+        }
+    }
+
+    /**
+     * 分離映像: 720p上限、H.264優先。ただし低解像度AVCより高解像度VP9が
+     * 明らかに良い場合はそちらを選ぶよう、コーデックに高さ換算のペナルティを付ける。
+     */
+    private fun chooseVideoOnly(streams: List<VideoStream>): VideoStream? {
+        val candidates = streams.filter {
+            isDirectUrl(it) && it.height in 1..720 &&
+                it.format in setOf(MediaFormat.MPEG_4, MediaFormat.WEBM)
+        }
+        if (candidates.isEmpty()) return null
+        fun codecPenalty(s: VideoStream) = when (codecFamily(s.codec)) {
+            "avc" -> 0
+            "vp9" -> 240
+            "av01" -> 420
+            else -> 540
+        }
+        return candidates.sortedWith(
+            compareByDescending<VideoStream> { it.height - codecPenalty(it) }
+                .thenByDescending { it.height }
+                .thenBy { if (it.fps in 1..30) 0 else 1 }
+                .thenByDescending { it.bitrate }
+        ).first()
+    }
+
+    /** 分離音声: 原音トラック優先、AAC/m4a優先、192kbps以下で最大。 */
+    private fun chooseAudio(streams: List<AudioStream>): AudioStream? {
+        val candidates = streams.filter {
+            isDirectUrl(it) && it.format in setOf(
+                MediaFormat.M4A, MediaFormat.MP3, MediaFormat.WEBMA_OPUS,
+                MediaFormat.WEBMA, MediaFormat.OPUS, MediaFormat.OGG,
+            )
+        }
+        if (candidates.isEmpty()) return null
+        fun trackRank(s: AudioStream) = when (s.audioTrackType) {
+            AudioTrackType.ORIGINAL, null -> 0
+            AudioTrackType.SECONDARY -> 1
+            AudioTrackType.DUBBED -> 2
+            AudioTrackType.DESCRIPTIVE -> 3
+        }
+        fun formatRank(s: AudioStream) = when {
+            s.format == MediaFormat.M4A || codecFamily(s.codec) == "aac" -> 0
+            s.format == MediaFormat.MP3 -> 1
+            codecFamily(s.codec) == "opus" -> 2
+            else -> 3
+        }
+        fun bitrate(s: AudioStream) =
+            if (s.averageBitrate > 0) s.averageBitrate else s.bitrate
+        return candidates.sortedWith(
+            compareBy<AudioStream> { trackRank(it) }
+                .thenBy { formatRank(it) }
+                .thenBy { if (bitrate(it) in 1..192) 0 else 1 }
+                .thenByDescending { if (bitrate(it) in 1..192) bitrate(it) else -bitrate(it) }
+        ).first()
+    }
+
+    /**
+     * ストリーム在庫を診断ログへ。URL・トークンは出さず、件数と
+     * 形式/解像度/deliveryMethod/コーデック/itagの内訳だけを残す。
+     * 次回実機ログで「Extractorが何を返しているか」を特定するため。
+     */
+    private fun logStreamInventory(info: StreamInfo, isLive: Boolean) {
+        DiagLog.log(
+            "video",
+            "ストリーム在庫 type=${info.streamType} live=$isLive" +
+                " 一体型=${info.videoStreams.size} 分離映像=${info.videoOnlyStreams.size}" +
+                " 音声=${info.audioStreams.size}" +
+                " dash=${if (info.dashMpdUrl.isNullOrBlank()) "無" else "有"}" +
+                " hls=${if (info.hlsUrl.isNullOrBlank()) "無" else "有"}"
+        )
+        logChunked("video", "在庫[一体型] ", summarizeVideoStreams(info.videoStreams))
+        logChunked("video", "在庫[分離映像] ", summarizeVideoStreams(info.videoOnlyStreams))
+        logChunked("video", "在庫[音声] ", summarizeAudioStreams(info.audioStreams))
+    }
+
+    private fun summarizeVideoStreams(streams: List<VideoStream>): String {
+        if (streams.isEmpty()) return "なし"
+        val groups = streams.groupingBy {
+            "${it.format}/${it.deliveryMethod}/${if (it.height > 0) "${it.height}p" else it.resolution}" +
+                "/${codecFamily(it.codec)}/itag${it.itag}" +
+                "/${if (isDirectUrl(it)) "直接URL" else "直接不可"}"
+        }.eachCount()
+        return groups.entries.sortedBy { it.key }
+            .joinToString(" ") { "${it.key}x${it.value}" }
+    }
+
+    private fun summarizeAudioStreams(streams: List<AudioStream>): String {
+        if (streams.isEmpty()) return "なし"
+        val groups = streams.groupingBy {
+            val bitrate = if (it.averageBitrate > 0) it.averageBitrate else it.bitrate
+            "${it.format}/${it.deliveryMethod}/${bitrate}kbps/${codecFamily(it.codec)}" +
+                "/itag${it.itag}/${it.audioTrackType ?: "種別不明"}" +
+                "/${if (isDirectUrl(it)) "直接URL" else "直接不可"}"
+        }.eachCount()
+        return groups.entries.sortedBy { it.key }
+            .joinToString(" ") { "${it.key}x${it.value}" }
+    }
+
+    /** DiagLogの1行上限 (300文字) で切れないよう分割して記録する。 */
+    private fun logChunked(tag: String, prefix: String, text: String) {
+        if (text.length <= 240) {
+            DiagLog.log(tag, prefix + text)
+            return
+        }
+        var rest = text
+        var part = 1
+        while (rest.isNotEmpty()) {
+            val chunk = rest.take(220)
+            DiagLog.log(tag, "$prefix($part) $chunk")
+            rest = rest.drop(220)
+            part++
+        }
     }
 
     /** 幅320以上で最小のもの、無ければ最大のもの。 */
@@ -245,7 +488,7 @@ object YouTubeRepository {
             if (!hasUserAgent) {
                 builder.header(
                     "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+                    USER_AGENT,
                 )
             }
             httpClient.newCall(builder.build()).execute().use { response ->

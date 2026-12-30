@@ -3,6 +3,7 @@
 # 最新APKをインストールし、メイン画面起動→診断コピー確認→丸画面ボタン
 # (エミュレータにdisplayId=2は無いのでフォールバック確認)→検索("test")→
 # 1件目タップ→再生画面到達までを自動操作する (0.3で診断/丸画面フェーズ追加)。
+# 0.4では診断ログ (logcatのMaruTubeDiag) にストリーム在庫が出るかも確認する。
 # 判定: publicsuffixes エラー / FATAL EXCEPTION / プロセス死亡 /
 #       再生画面に到達しない場合は失敗。
 # YouTube側要因 (bot判定等) の検索・再生失敗は、エラー表示が正しく
@@ -224,6 +225,9 @@ if [ "$OUTCOME" = "results" ]; then
   fi
 fi
 adb logcat -d > artifacts/logcat.txt 2>/dev/null || true
+grep "MaruTubeDiag" artifacts/logcat.txt > artifacts/diag-logcat.txt 2>/dev/null || true
+echo "=== stream inventory in diagnostics ==="
+grep -E "ストリーム在庫|在庫\[|選択方式=" artifacts/diag-logcat.txt || echo "(no stream inventory log)"
 echo "=== playback outcome: $PLAY_OUTCOME (time=$PLAY_TIME) ==="
 grep -o 'text="[^"]*"' artifacts/04-player.xml 2>/dev/null | head -20 || true
 
@@ -254,6 +258,17 @@ if ! adb shell pidof "$PKG" >/dev/null 2>&1; then
 fi
 if [ "$OUTCOME" = "timeout" ]; then
   echo "::warning::search did not finish within 90s (outcome unknown)"
+fi
+# 動画情報取得まで進んだ場合は、在庫ログが必ず出ているはず。
+# bot判定等で情報取得前に止まった場合は警告のみ (実機/通常回線で確認)。
+if grep -q "ストリーム在庫" artifacts/diag-logcat.txt 2>/dev/null; then
+  echo "stream inventory log confirmed"
+elif [ "$PLAY_OUTCOME" = "playing" ] || [ "$PLAY_OUTCOME" = "playing-zero" ] || \
+     grep -q "選択方式=" artifacts/diag-logcat.txt 2>/dev/null; then
+  echo "::error::stream inventory log missing although video info was loaded"
+  FAIL=1
+else
+  echo "::warning::stream inventory log not reached (video info may have been blocked)"
 fi
 case "$PLAY_OUTCOME" in
   playing)

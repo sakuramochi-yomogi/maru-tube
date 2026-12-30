@@ -5,7 +5,7 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 画面と再生は自前実装。Googleアカウント・APIキー不要。
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.3 (診断強化+丸画面起動修正+再生停止対策)
+- 現在の版: 0.4 (Media3 ExoPlayer移行+ストリーム選択改善)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
 ## できること (0.1〜)
@@ -18,7 +18,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   (版・端末情報・直近200件の診断ログ全文)
 - 丸画面: 音声検索 (SpeechRecognizer)、検索結果カルーセル
   (中央1件大きく円形サムネイル+上下に前後候補、上下フリック/タップで送る、中央タップで再生)
-- プレイヤー: 一体型 (プログレッシブ) ストリーム再生 (MP4優先・360p目安)、
+- プレイヤー (0.4): Media3 ExoPlayer + SurfaceView。ストリーム選択は
+  ライブ=HLS → 一体型URL (720p以下で最大) → 分離型 (映像720p上限・H.264優先
+  +音声AAC/m4a優先を `MergingMediaSource` で合体) → DASH → HLS。
+  選んだ方式と画質 (例: 「720p 分離型」) を画面と診断ログに表示。
   フィット表示、中央タップで再生/一時停止、左右ダブルタップで10秒送り/戻し、
   円の縁の進捗アーク表示+アークドラッグでシーク。音量キーは通常通り。
 - エラー時は理由を表示+再試行。エラー文は選択可能で「エラーをコピー」ボタン付き
@@ -29,16 +32,21 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   丸画面起動などを時刻付きで直近200件記録 (ストリームURL全体は記録せず
   ホスト名のみ)。メイン画面の「診断をコピー」、プレイヤー/丸画面の
   診断行タップで全文コピー可能。
-- 再生が途中で止まった場合 (0.3): buffering%表示、WakeLock、
-  停滞検知 (10秒進まない) とエラー時の自動復旧を最大2回
-  (同じURLで再prepare→動画情報取り直し) 試行し、段階を画面とログに出す。
+- 再生が途中で止まった場合: buffering%+先読み秒数表示、WakeLock、
+  停滞検知 (位置も先読みも10秒進まない) とエラー時の自動復旧を最大2回
+  (同じストリームで作り直し→動画情報取り直し) 試行し、段階を画面とログに出す。
+  バッファは最小30秒/最大120秒、開始2.5秒・再バッファ後5秒で再開。
+- 動画情報取得時 (0.4) はストリーム在庫 (一体型/分離映像/音声の件数と
+  形式・解像度・deliveryMethod・コーデック・itag・直接URL可否の内訳) を
+  診断ログへ記録する (URLやトークンは記録しない)。
 
 ## 制限 (正直なところ)
 
-- 再生エンジンは Android標準 `MediaPlayer` + `SurfaceView`。
-  720p分離型 (映像と音声が別URL) に対応する Media3 ExoPlayer への移行は
-  設計書の0.3予定から後ろ倒し (0.3は診断と安定化を優先)。
-- 一体型ストリームが無い動画は再生できない (ライブは HLS フォールバックを試みるが未確認)。
+- 再生エンジンは Media3 ExoPlayer 1.11.2 + `SurfaceView` (media3-uiは未使用)。
+  一体型/分離型/DASH/HLSに対応するが、実機でどの方式が返り安定再生できるかは
+  0.4の実機確認待ち。SABR等で直接URLが返らない動画はDASH/HLSフォールバックになる。
+- オーディオフォーカスは未申請 (まるチャームとの競合対策は合体時に検討)。
+  まるチャームの音声と重なる可能性がある。
 - 年齢制限・地域制限・bot判定 (reCAPTCHA/429) の動画は再生できない場合がある。
 - YouTube側の変更で検索・再生が突然壊れることがある。その場合は通常
   NewPipeExtractor の版を上げて再ビルドすれば直る (版は `Model.kt` の `Versions` と
@@ -56,12 +64,12 @@ Gradleデーモンが使えない環境向けの手動ビルド (aapt2 / kotlinc
   2.2系ではメタデータを読めずコンパイルできない)
 
 ```sh
-./fetch-deps.sh   # 依存JARを deps/ に取得 (初回のみ)
+./fetch-deps.sh   # 依存JAR/AARを deps/ に取得 (初回のみ)
 JAVA_HOME=~/workspace/tools/jdk \
 ANDROID_HOME=~/workspace/tools/android-sdk \
 KOTLINC_HOME=~/workspace/tools/kotlinc-2.5.0/kotlinc \
 ./build-manual.sh
-# -> app/build/outputs/apk/maru-tube-0.3.apk と ../maru-tube-0.3.apk
+# -> app/build/outputs/apk/maru-tube-0.4.apk と ../maru-tube-0.4.apk
 ```
 
 署名鍵 `maru-tube.keystore` はこのアプリ専用で、全バージョン共通。
@@ -86,11 +94,34 @@ build-tools 同梱 R8 が Kotlin 2.5 のメタデータを読めないためで�
 | okio.jar | 3.6.0 (okio-jvm) | Maven Central |
 | kotlin-stdlib.jar | 2.5.0 | Maven Central |
 | annotations.jar | 13.0 | Maven Central |
+| media3-*.aar (exoplayer / exoplayer-hls / exoplayer-dash / common / container / datasource / decoder / extractor / database) | 1.11.2 | Google Maven |
+| annotation-experimental-1.3.1.aar | 1.3.1 | Google Maven |
+| exifinterface-1.3.6.aar | 1.3.6 | Google Maven |
+| androidx-annotation.jar | 1.6.0 | Google Maven |
+| concurrent-futures.jar | 1.2.0 | Google Maven |
+| guava.jar | 33.3.1-android | Maven Central |
+| failureaccess.jar | 1.0.2 | Maven Central |
+| checker-qual.jar | 3.43.0 | Maven Central |
+| error-prone-annotations.jar | 2.28.0 | Maven Central |
+| j2objc-annotations.jar | 3.0.0 | Maven Central |
+
+Media3の推移的依存のうち `listenablefuture` はGuava本体に含まれるため別途入れない
+(クラス重複防止)。AARは手動ビルドで `classes.jar`・`res`・`assets`・`jni`・
+`libs/*.jar` を展開して同梱し、Media3リソース (`exo_download_*`) とdex含有を
+ビルド時に確認する。AAR Manifestの権限は自動マージされないため
+`ACCESS_NETWORK_STATE` / `WAKE_LOCK` はアプリManifestへ明記している。
 
 sha256:
 
 ```
+fbc64f5c44a7added8b6eab517cf7d70555e25153bf5d44a6ed9b0e5312f7de9  androidx-annotation.jar
 ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478  annotations.jar
+3fbc2e98f05854c3df16df9abaa955b91b15b3ecac33623208ed6424640ef0f6  checker-qual.jar
+4810315a798690b5d3bb40c92bcd41c045fd2c36bbfc50b27cbac3d6a0eda190  concurrent-futures.jar
+f3fc8a3a0a4020706a373b00e7f57c2512dd26d1f83d28c7d38768f8682b231e  error-prone-annotations.jar
+8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064  failureaccess.jar
+2c3e41d1b380f2044d257947a3aa82dabf3ae4b978622745254aa18b6cf89ab0f  guava.jar
+88241573467ddca44ffd4d74aa04c2bbfd11bf7c17e0c342c94c9de7a70a7c64  j2objc-annotations.jar
 fabbb4aaf7fb5340aed0613826ecd110427999d765d8e0367cedde2950d7097c  jsoup.jar
 766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7  jsr305.jar
 6163cdd7e635d01bf9f0329f9b4e7f67bb46454497c235e82d129fee470183a7  kotlin-stdlib.jar
@@ -101,6 +132,17 @@ b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0  okhttp.jar
 6f3b270f8d5ce252328c62d103f180bb3f8ca02528652288e4536fc059f890f8  protobuf-javalite.jar
 ff38ad60aa32a23942f60242a433a2583a5407841745510754a43e0e61dd95cf  rhino-engine.jar
 98a06d42bdd69da15bf9c2a7812b4cfe648ca9e64fe8baaeb502a32b0ed2c8ac  rhino.jar
+e4d49dc3880b7b7437ea54ce71461e02897faa4e1ecc53e63ecadb1a14c20c9c  annotation-experimental-1.3.1.aar
+1804105e9e05fdd8f760413bad5de498c381aa329f4f9d94c851bc891ac654c6  exifinterface-1.3.6.aar
+0a0a63a7b8a04373dcec765d9172c3b5013f3945ffe5dc98192bbadc4f9f6d8e  media3-common-1.11.2.aar
+930fca2f018f06f1d08c12599f8c97f31eddbd728edee5de06eb53a882f8fc54  media3-container-1.11.2.aar
+520e6f814e42a7d428db187ac073b453c0fcba0f4f5f4edd1cf33fafd2cfb740  media3-database-1.11.2.aar
+490fd23c7562a6a1183d63bf854b291ae3a77dce5a151450aa1937148c80c60b  media3-datasource-1.11.2.aar
+c3bcd704959026e0d644b0260f9e682a2e26e7357c2cf82d990bcb323f800d49  media3-decoder-1.11.2.aar
+80f9c174ffd0fbdda8aa0078cd48c756a1954ec11b289a1e6fac41f6d02c8f17  media3-exoplayer-1.11.2.aar
+eda5ca5879d1016b2f6cb7a79fd8bef864017a3e62e8ece8c25b3a595373920c  media3-exoplayer-dash-1.11.2.aar
+bd7aeac8dc60b3ee926eddbe05e29f27dc53c81514cae3271b2edab693f34262  media3-exoplayer-hls-1.11.2.aar
+6b2d58d23a0c53425249d8b7c945600019d61a8b404c8fb8cd9ca860c5738508  media3-extractor-1.11.2.aar
 ```
 
 ## 動作テスト (GitHub Actions)
@@ -111,6 +153,8 @@ pushのたびに `.github/workflows/emulator-test.yml` がAPI 34エミュレー�
 1件目タップ→再生画面到達まで自動操作する。
 スクリーンショット・UI階層・logcatはartifactに保存される。
 `publicsuffixes` エラー (0.1のバグ) やクラッシュがあれば失敗。
+APK内の依存リソースとMedia3 dex/リソース含有も確認し、動画情報取得まで
+進んだ場合は診断ログ (logcat) のストリーム在庫も確認する。
 エミュレータはデータセンターIPのため、YouTubeのbot判定で検索だけ失敗する
 場合がある (その場合は内容を表示し、テスト自体は失敗にしない)。
 
