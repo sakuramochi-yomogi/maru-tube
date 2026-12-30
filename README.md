@@ -117,6 +117,10 @@ Media3の推移的依存のうち `listenablefuture` はGuava本体に含まれ�
 ビルド時に確認する。AAR Manifestの権限は自動マージされないため
 `ACCESS_NETWORK_STATE` / `WAKE_LOCK` はアプリManifestへ明記している。
 
+`fetch-deps.sh` は期待sha256を埋め込み、取得後に自動照合する
+(不一致ならエラーで停止。既存ファイルが一致すれば再取得を省略)。
+依存の版を上げるときは `fetch-deps.sh` の期待値と下の表を両方更新すること。
+
 sha256:
 
 ```
@@ -126,7 +130,7 @@ ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478  annotations.ja
 4810315a798690b5d3bb40c92bcd41c045fd2c36bbfc50b27cbac3d6a0eda190  concurrent-futures.jar
 f3fc8a3a0a4020706a373b00e7f57c2512dd26d1f83d28c7d38768f8682b231e  error-prone-annotations.jar
 8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064  failureaccess.jar
-2c3e41d1b380f2044d257947a3aa82dabf3ae4b978622745254aa18b6cf89ab0f  guava.jar
+2c3e41d1b380f2044d257947a3aa82dabf3ae4b978622745254aa18b6cf89ab0  guava.jar
 88241573467ddca44ffd4d74aa04c2bbfd11bf7c17e0c342c94c9de7a70a7c64  j2objc-annotations.jar
 fabbb4aaf7fb5340aed0613826ecd110427999d765d8e0367cedde2950d7097c  jsoup.jar
 766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7  jsr305.jar
