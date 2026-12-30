@@ -80,6 +80,21 @@ else:
 PY
 }
 
+# System UI等の「isn't responding」ダイアログが出ていたら Wait を押して閉じる
+# (0.4.1のCI run 52763044842 はこのダイアログで検索欄が見つからず失敗した)
+dismiss_anr() {
+  if grep -q "isn't responding" "$1" 2>/dev/null; then
+    WAIT_POS=$(center_of "$1" "Wait")
+    if [ -n "$WAIT_POS" ]; then
+      echo "dismissing ANR dialog (Wait) at $WAIT_POS"
+      adb shell input tap $WAIT_POS
+      sleep 5
+      return 0
+    fi
+  fi
+  return 1
+}
+
 adb wait-for-device
 adb shell settings put global window_animation_scale 0 || true
 # 全画面 (immersive) 初回確認ダイアログ "Viewing full screen / Got it" を抑止
@@ -126,16 +141,55 @@ else
   fi
   echo "=== round outcome: $ROUND_OUTCOME ==="
   grep -o 'text="[^"]*"' artifacts/01b-round.xml | head -20 || true
+  # ANRダイアログ等で判定できなかった場合は閉じて一度だけ再試行
+  if [ "$ROUND_OUTCOME" = "unknown" ]; then
+    dismiss_anr artifacts/01b-round.xml || true
+    adb shell am start -n "$PKG/.MainActivity"
+    sleep 4
+    dump_ui "01c-main.xml"
+    POS2=$(center_of artifacts/01c-main.xml "● 丸画面で開く")
+    if [ -n "$POS2" ]; then
+      echo "retrying round button at $POS2"
+      adb shell input tap $POS2
+      sleep 6
+      dump_ui "01b-round.xml"
+      shot "01b-round.png"
+      if grep -q "見つからないため通常起動" artifacts/01b-round.xml; then
+        ROUND_OUTCOME="fallback-status"
+      elif grep -q "音声検索" artifacts/01b-round.xml; then
+        ROUND_OUTCOME="round-opened"
+      elif grep -q "丸画面へ起動を投げました" artifacts/01b-round.xml; then
+        ROUND_OUTCOME="launched-status"
+      fi
+      echo "=== round outcome after retry: $ROUND_OUTCOME ==="
+    fi
+  fi
   # メイン画面へ戻して検索フェーズへ
   adb shell input keyevent 4
   sleep 2
   adb shell am start -n "$PKG/.MainActivity"
   sleep 4
   dump_ui "01c-main.xml"
+  if dismiss_anr artifacts/01c-main.xml; then
+    adb shell am start -n "$PKG/.MainActivity"
+    sleep 4
+    dump_ui "01c-main.xml"
+  fi
   shot "01c-main.png"
 fi
 
 # 検索欄 (最初のEditText) をタップして "test" を入力
+# ANRダイアログ等で見つからない場合は閉じて数回リトライする
+POS=""
+for i in 1 2 3; do
+  POS=$(center_of artifacts/01c-main.xml "android.widget.EditText")
+  if [ -n "$POS" ]; then break; fi
+  echo "search input not found (try $i), checking for ANR dialog"
+  dismiss_anr artifacts/01c-main.xml || sleep 5
+  adb shell am start -n "$PKG/.MainActivity"
+  sleep 4
+  dump_ui "01c-main.xml"
+done
 POS=$(center_of artifacts/01c-main.xml "android.widget.EditText")
 if [ -z "$POS" ]; then
   echo "::error::search input not found in UI hierarchy"
