@@ -57,6 +57,16 @@ object DiagLog {
         }
     }
 
+    private val onceKeys = mutableSetOf<String>()
+
+    /** 同じ警告を繰り返し出さないための1セッション1回だけの記録 (0.5.2)。 */
+    fun logOnce(key: String, tag: String, message: String) {
+        synchronized(this) {
+            if (!onceKeys.add(key)) return
+        }
+        log(tag, message)
+    }
+
     @Synchronized
     fun dump(maxLines: Int = MAX_LINES): String =
         lines.toList().takeLast(maxLines).joinToString("\n")

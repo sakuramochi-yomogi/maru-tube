@@ -114,11 +114,22 @@ object YouTubeRepository {
         initialized = true
     }
 
-    /** 結果はメインスレッドで返す。error が非nullなら失敗 (短い日本語+例外種別)。 */
-    fun search(query: String, callback: (items: List<VideoItem>, error: AppError?) -> Unit) {
-        DiagLog.log("search", "開始 (キーワード${query.length}文字)")
+    /**
+     * 結果はメインスレッドで返す。error が非nullなら失敗 (短い日本語+例外種別)。
+     * musicOnly=true のときはYouTube Musicの曲検索フィルタ (MUSIC_SONGS) を使う (0.5.2)。
+     * 曲として登録されているものだけが並ぶ代わり、Musicに無い動画は出てこない。
+     */
+    fun search(
+        query: String,
+        musicOnly: Boolean = false,
+        callback: (items: List<VideoItem>, error: AppError?) -> Unit,
+    ) {
+        DiagLog.log(
+            "search",
+            "開始 (キーワード${query.length}文字" + if (musicOnly) ", 音楽のみ=MUSIC_SONGS" else ")"
+        )
         executor.execute {
-            val result = runCatching { searchBlocking(query) }
+            val result = runCatching { searchBlocking(query, musicOnly) }
             result.fold(
                 onSuccess = { DiagLog.log("search", "成功 ${it.size}件") },
                 onFailure = {
@@ -215,27 +226,62 @@ object YouTubeRepository {
         }
     }
 
+    /** 関連動画キャッシュ (URL -> 一覧)。画質切替のたびに取り直さないため (0.5.2)。 */
+    private val relatedCache = LinkedHashMap<String, List<VideoItem>>()
+
     /**
      * 関連動画を後から取得する (0.5.1)。再生開始を待たせないため、
      * プレイヤーが再生を始めた後に呼ぶ。取得済みextractorがあれば再利用する。
+     *
+     * 0.5.2修正: 以前は extractor.relatedStreams を読んでいたが、これは常にnullになる。
+     * YoutubeStreamExtractorは getRelatedItems() (MultiInfoItemsCollector) だけを
+     * 実装しており、基底クラスの getRelatedStreams() は collectorが
+     * StreamInfoItemsCollectorでない場合にnullを返すため。0.5で20件取れていたのは
+     * StreamInfo.getInfo が getRelatedItems() 経由で読んでいたから。
+     * ここでも getRelatedItems() を読み、StreamInfoItemだけに絞る。
      */
     fun related(url: String, callback: (items: List<VideoItem>) -> Unit) {
+        synchronized(this) { relatedCache[url] }?.let { cached ->
+            DiagLog.log("video", "関連動画 ${cached.size}件 (キャッシュ)")
+            mainHandler.post { callback(cached) }
+            return
+        }
         executor.execute {
             val startedAt = System.currentTimeMillis()
+            var note = "relatedItems経由"
             val items: List<VideoItem> = runCatching {
                 init()
                 val extractor = synchronized(this) {
                     detailCache.entries.firstOrNull { it.key.startsWith("$url|") }
                         ?.value?.extractor
-                } ?: ServiceList.YouTube.getStreamExtractor(url).also { it.fetchPage() }
-                extractor.relatedStreams?.getItems()?.map { toVideoItem(it) } ?: emptyList()
+                } ?: ServiceList.YouTube.getStreamExtractor(url).also {
+                    it.fetchPage()
+                    note = "relatedItems経由 (extractor新規取得)"
+                }
+                val collector = extractor.relatedItems
+                if (collector == null) {
+                    // 年齢制限動画ではextractorがnullを返す
+                    note = "relatedItems=null (年齢制限等)"
+                    emptyList<VideoItem>()
+                } else {
+                    collector.getItems().filterIsInstance<StreamInfoItem>()
+                        .map { toVideoItem(it) }
+                }
             }.getOrElse {
                 DiagLog.log("video", "関連動画取得失敗 ${it.javaClass.simpleName}: ${it.message}")
                 emptyList()
             }
+            if (items.isNotEmpty()) {
+                synchronized(this) {
+                    relatedCache[url] = items
+                    while (relatedCache.size > DETAIL_CACHE_MAX) {
+                        relatedCache.remove(relatedCache.keys.first())
+                    }
+                }
+            }
             DiagLog.log(
                 "video",
-                "関連動画 ${items.size}件 (${System.currentTimeMillis() - startedAt}ms)"
+                "関連動画 ${items.size}件 ($note, ${System.currentTimeMillis() - startedAt}ms)"
             )
             mainHandler.post { callback(items) }
         }
@@ -280,11 +326,14 @@ object YouTubeRepository {
         isShort = item.isShortFormContent,
     )
 
-    private fun searchBlocking(query: String): List<VideoItem> {
+    private fun searchBlocking(query: String, musicOnly: Boolean = false): List<VideoItem> {
         init()
         val extractor = ServiceList.YouTube.getSearchExtractor(
             query,
-            listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+            listOf(
+                if (musicOnly) YoutubeSearchQueryHandlerFactory.MUSIC_SONGS
+                else YoutubeSearchQueryHandlerFactory.VIDEOS
+            ),
             "",
         )
         // SearchInfo.getInfo は取得失敗を errors に飲み込んで空リストを返すことがあるため、
@@ -295,7 +344,10 @@ object YouTubeRepository {
         if (items.isEmpty()) {
             val firstError = info.errors.firstOrNull()
             if (firstError != null) throw firstError
-            throw ExtractionException("検索結果が0件でした")
+            throw ExtractionException(
+                if (musicOnly) "音楽のみ検索で0件でした (YouTube Musicに曲として無い可能性)"
+                else "検索結果が0件でした"
+            )
         }
         return items
     }

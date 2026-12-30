@@ -43,6 +43,7 @@ class MainActivity : Activity() {
     private var playlists: List<Playlist> = emptyList()
     private var currentPlaylist: Playlist? = null
     private lateinit var qualityLabel: TextView
+    private var notifButton: android.widget.Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,6 +58,7 @@ class MainActivity : Activity() {
         CrashLog.currentScreen = "メイン画面"
         DiagLog.log("main", "onResume ${DiagLog.displayInfo(this)}")
         if (::qualityLabel.isInitialized) updateQualityLabel()
+        refreshNotificationButton()
         when (mode) {
             Mode.HISTORY -> showHistory()
             Mode.PLAYLISTS -> showPlaylists()
@@ -157,6 +159,28 @@ class MainActivity : Activity() {
         searchRow.addView(searchInput)
         searchRow.addView(searchButton)
         root.addView(searchRow)
+
+        // 音楽のみ検索の切替 (0.5.2)。YouTube Musicの曲だけが並ぶ。
+        val musicSearchButton = Ui.button(this, "").apply {
+            fun refresh() {
+                text = "🎵 音楽のみ検索: " +
+                    if (Store.musicSearchOnly(this@MainActivity)) "ON (曲だけ)" else "OFF"
+            }
+            refresh()
+            setOnClickListener {
+                val next = !Store.musicSearchOnly(this@MainActivity)
+                Store.setMusicSearchOnly(this@MainActivity, next)
+                refresh()
+                setStatus(
+                    if (next) "音楽のみ検索ON: YouTube Musicの曲だけが並びます"
+                    else "音楽のみ検索OFF: 通常の動画検索です"
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        root.addView(musicSearchButton)
 
         // URL行
         val urlRow = LinearLayout(this).apply {
@@ -263,6 +287,20 @@ class MainActivity : Activity() {
         }
         root.addView(bgAudioButton)
 
+        // 通知許可の導線 (0.5.2): 許可が無いときだけ出す。
+        // 許可が無いと裏再生の通知と停止ボタンが出ない。ダイアログは押したときだけ。
+        notifButton = Ui.button(this, "通知を許可する (裏再生の通知・停止ボタン用)").apply {
+            setOnClickListener {
+                DiagLog.log("main", "通知許可ボタン")
+                requestNotificationPermission()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        root.addView(notifButton)
+        refreshNotificationButton()
+
         // 表示切替: 検索結果 / 履歴・続きから / 再生リスト
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -333,9 +371,10 @@ class MainActivity : Activity() {
             return
         }
         lastQuery = query
+        val musicOnly = Store.musicSearchOnly(this)
         progress.visibility = View.VISIBLE
-        setStatus("検索中: $query")
-        YouTubeRepository.search(query) { results, error ->
+        setStatus("検索中: $query" + if (musicOnly) " (音楽のみ)" else "")
+        YouTubeRepository.search(query, musicOnly) { results, error ->
             progress.visibility = View.GONE
             if (error != null) {
                 setError("検索: $query", "検索に失敗: ${error.summary}", error.detail)
@@ -419,6 +458,33 @@ class MainActivity : Activity() {
 
     private fun updateQualityLabel() {
         qualityLabel.text = "画質: ${Store.quality(this).label}"
+    }
+
+    /** 通知許可が無いときだけ許可ボタンを出す (0.5.2)。 */
+    private fun refreshNotificationButton() {
+        val button = notifButton ?: return
+        val granted = android.os.Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        button.visibility = if (granted) View.GONE else View.VISIBLE
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 2001) {
+            val granted = grantResults.firstOrNull() ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            DiagLog.log("main", "通知許可結果 granted=$granted")
+            refreshNotificationButton()
+            setStatus(
+                if (granted) "通知を許可しました。裏再生中に通知と停止ボタンが出ます"
+                else "通知は許可されませんでした。音声継続自体は有効です"
+            )
+        }
     }
 
     private fun requestNotificationPermission() {

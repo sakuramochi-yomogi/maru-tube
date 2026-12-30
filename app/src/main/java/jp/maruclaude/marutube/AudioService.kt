@@ -107,7 +107,10 @@ class AudioService : Service() {
                 context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             ) {
-                DiagLog.log("music", "通知許可なし (通知は表示されないが音声継続は有効)")
+                DiagLog.logOnce(
+                    "notif-permission", "music",
+                    "通知許可なし (通知は表示されないが音声継続は有効。メイン画面から許可できる)"
+                )
             }
             runCatching {
                 context.startForegroundService(

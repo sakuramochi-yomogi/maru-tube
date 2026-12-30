@@ -143,12 +143,25 @@ class PlayerActivity : Activity() {
     private var backgroundPlaying = false
     // 開始までの所要時間計測 (0.5.1)
     private var tapAtMs = 0L
+    /** 開始時間計測の起点。初回はタップ時刻、切替・再試行はその操作時刻 (0.5.2)。 */
+    private var timingBaseMs = 0L
+    /**
+     * 情報取得の世代番号 (0.5.2)。画質切替を続けて行うと複数の取得が並走するため、
+     * 最新の世代の結果だけを有効にし、古い結果は破棄する。
+     */
+    private var loadGeneration = 0
     private var loadStartedAtMs = 0L
     private var infoDoneAtMs = 0L
     private var playbackStartedAtMs = 0L
     private var timingLogged = false
     private val backStack = mutableListOf<VideoItem>()
     private lateinit var qualityButton: android.widget.Button
+    private var audioToggleButton: android.widget.Button? = null
+    private var fullscreenButton: android.widget.Button? = null
+    /** 音声のみから動画に戻すときの画質 (0.5.2)。 */
+    private var lastVideoQuality: Quality = Quality.P720
+    /** メイン画面の全画面モード (横向き没入、0.5.2)。丸画面のフィルとは別物。 */
+    private var fullscreenMode = false
     private lateinit var volumeKeys: VolumeLongPress
     private val hideOverlayRunnable = Runnable { setOverlayVisible(false) }
 
@@ -170,6 +183,7 @@ class PlayerActivity : Activity() {
         initialResumeMs = intent?.getLongExtra(EXTRA_RESUME_MS, 0L) ?: 0L
         tapAtMs = intent?.getLongExtra(EXTRA_TAP_MS, 0L) ?: 0L
         quality = Store.quality(this)
+        lastVideoQuality = if (quality == Quality.AUDIO) Quality.P720 else quality
         fillMode = Store.fillMode(this)
         volumeKeys = VolumeLongPress(
             this,
@@ -198,7 +212,7 @@ class PlayerActivity : Activity() {
         ThumbLoader.load(intent?.getStringExtra(EXTRA_THUMBNAIL)) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
-        loadDetail(resumeMs = initialResumeMs)
+        loadDetail(resumeMs = initialResumeMs, fromTap = true)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -224,8 +238,12 @@ class PlayerActivity : Activity() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         Ui.forceRoundWindow(this)
-        DiagLog.log("player", "構成変更 ${DiagLog.displayInfo(this)}")
-        detail?.let { fitSurface(it.width, it.height) }
+        refreshFullscreenButton()
+        DiagLog.log(
+            "player",
+            "構成変更 ${DiagLog.displayInfo(this)}" + if (fullscreenMode) " 全画面中" else ""
+        )
+        detail?.let { d -> container.post { fitSurface(d.width, d.height) } }
     }
 
     /** 通知許可の状態を記録する。許可要求はメイン画面側で行う (丸画面では出さない)。 */
@@ -234,7 +252,10 @@ class PlayerActivity : Activity() {
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
-            DiagLog.log("music", "通知許可なし (メイン画面で許可すると通知が出る。音声継続自体は有効)")
+            DiagLog.logOnce(
+                "notif-permission", "music",
+                "通知許可なし (メイン画面の「通知を許可する」から許可すると裏再生の通知と停止ボタンが出る。音声継続自体は有効)"
+            )
         }
     }
 
@@ -344,7 +365,9 @@ class PlayerActivity : Activity() {
         ).apply { setMargins(margin, 0, margin, Ui.dp(this@PlayerActivity, 4f)) })
 
         val backButton = Ui.button(this, "⌂ 戻る").apply {
-            setOnClickListener { finish() }
+            setOnClickListener {
+                if (fullscreenMode) setFullscreenMode(false, "戻るボタン") else finish()
+            }
         }
         overlay.addView(backButton, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
@@ -366,6 +389,26 @@ class PlayerActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
             Gravity.BOTTOM or Gravity.END,
         ).apply { setMargins(0, 0, margin, margin) })
+
+        // 音声のみ⇔動画の一発切替 (0.5.2)。画質ボタンの循環連打は不要。
+        audioToggleButton = Ui.button(this, "").apply {
+            setOnClickListener { toggleAudioOnly() }
+        }
+        overlay.addView(audioToggleButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.BOTTOM or Gravity.START,
+        ).apply { setMargins(margin, 0, 0, margin + Ui.dp(this@PlayerActivity, 52f)) })
+        refreshAudioToggleButton()
+
+        // メイン画面の全画面 (横向き没入、0.5.2)。丸画面では出さない。
+        fullscreenButton = Ui.button(this, "⛶ 全画面").apply {
+            setOnClickListener { setFullscreenMode(!fullscreenMode, "全画面ボタン") }
+        }
+        overlay.addView(fullscreenButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.TOP or Gravity.END,
+        ).apply { setMargins(0, margin, margin, 0) })
+        refreshFullscreenButton()
 
         container.addView(
             overlay,
@@ -591,10 +634,16 @@ class PlayerActivity : Activity() {
         manual: Boolean = false,
         resumeMs: Long = 0L,
         forceRefresh: Boolean = false,
+        fromTap: Boolean = false,
     ) {
         if (manual) recoveryAttempts = 0
         loadStartedAtMs = SystemClock.elapsedRealtime()
+        // 開始時間の起点: 初回だけタップ時刻、画質切替・再試行・次動画は操作時刻から測る
+        timingBaseMs = if (fromTap && tapAtMs > 0) tapAtMs else loadStartedAtMs
         timingLogged = false
+        val generation = ++loadGeneration
+        val requestUrl = videoUrl
+        val requestQuality = quality
         loadingLabel.text = if (recoveryAttempts > 0) {
             "再接続中… (${recoveryAttempts}/2)"
         } else "読み込み中…"
@@ -604,12 +653,20 @@ class PlayerActivity : Activity() {
             showError("動画URLがありません", "再生開始")
             return
         }
-        DiagLog.log("player", "動画情報取得開始 manual=$manual resume=${resumeMs}ms")
+        DiagLog.log("player", "動画情報取得開始 manual=$manual resume=${resumeMs}ms 世代=$generation")
         // 手動再試行・画質切替・403復旧ではキャッシュを使わず取り直す
         YouTubeRepository.video(
-            videoUrl, quality, forceRefresh = forceRefresh || manual
+            requestUrl, requestQuality, forceRefresh = forceRefresh || manual
         ) { result, error ->
             if (isFinishing || isDestroyed) return@video
+            if (generation != loadGeneration) {
+                // 画質切替などを続けて行った場合の古い取得結果。再生を上書きしない。
+                DiagLog.log(
+                    "player",
+                    "古い情報取得結果を破棄 世代=$generation (最新=$loadGeneration) 画質=${requestQuality.label}"
+                )
+                return@video
+            }
             if (error != null || result == null) {
                 showError(error?.summary ?: "動画情報の取得に失敗しました", "動画情報取得: $videoUrl", error?.detail)
                 return@video
@@ -784,7 +841,9 @@ class PlayerActivity : Activity() {
             DiagLog.log(
                 "player",
                 "状態=$stateName pos=${lastKnownPositionMs}ms buffered=${bufferedPositionMs}ms" +
-                    " buffering=$bufferingPercent%"
+                    " 先読み=${(bufferedPositionMs - lastKnownPositionMs).coerceAtLeast(0L) / 1000}秒" +
+                    " buffering=$bufferingPercent%" +
+                    if (backgroundPlaying) " 裏再生中" else ""
             )
             when (state) {
                 Player.STATE_BUFFERING -> {
@@ -804,10 +863,10 @@ class PlayerActivity : Activity() {
                         if (!timingLogged) {
                             timingLogged = true
                             val nowMs = SystemClock.elapsedRealtime()
-                            val tapBase = if (tapAtMs > 0) tapAtMs else loadStartedAtMs
+                            val tapBase = if (timingBaseMs > 0) timingBaseMs else loadStartedAtMs
                             DiagLog.log(
                                 "player",
-                                "開始時間 タップ->情報取得完了=${infoDoneAtMs - tapBase}ms" +
+                                "開始時間 操作->情報取得完了=${infoDoneAtMs - tapBase}ms" +
                                     " 情報取得->再生開始=${playbackStartedAtMs - infoDoneAtMs}ms" +
                                     " 再生開始->READY=${nowMs - playbackStartedAtMs}ms" +
                                     " 合計=${nowMs - tapBase}ms"
@@ -1091,9 +1150,13 @@ class PlayerActivity : Activity() {
                 saveHistoryNow(pos)
                 DiagLog.log(
                     "player",
-                    "再生中 pos=${pos}ms duration=${durationMs}ms" +
-                        " buffered=${bufferedPositionMs}ms buffering=$bufferingPercent%" +
-                        " state=$playbackState playing=${p.isPlaying} playWhenReady=${p.playWhenReady}"
+                    "再生中 pos=${pos}ms duration=" +
+                        (if (durationMs > 0) "${durationMs}ms" else "不明") +
+                        " buffered=${bufferedPositionMs}ms" +
+                        " 先読み=${(bufferedPositionMs - pos).coerceAtLeast(0L) / 1000}秒" +
+                        " buffering=$bufferingPercent%" +
+                        " state=$playbackState playing=${p.isPlaying} playWhenReady=${p.playWhenReady}" +
+                        if (backgroundPlaying) " 裏再生中" else ""
                 )
             }
             // 停滞検知: 再生したい状態なのに位置も先読みも10秒進まなければ自動復旧。
@@ -1177,7 +1240,18 @@ class PlayerActivity : Activity() {
     }
 
     private fun cycleQuality() {
-        quality = quality.next()
+        // 画質ボタンは動画画質 (720/480/360) だけを循環する (0.5.2)。
+        // 音声のみへの出入りは一発切替ボタンで行う。
+        if (audioOnlyMode) {
+            lastVideoQuality = lastVideoQuality.nextVideo()
+            Toast.makeText(
+                this, "動画に戻したときの画質: ${lastVideoQuality.label}", Toast.LENGTH_SHORT
+            ).show()
+            DiagLog.log("player", "音声のみ中に動画画質設定 -> ${lastVideoQuality.label}")
+            return
+        }
+        quality = quality.nextVideo()
+        lastVideoQuality = quality
         Store.setQuality(this, quality)
         qualityButton.text = "画質: ${quality.label}"
         DiagLog.log("player", "画質切替 -> ${quality.label} pos=${lastKnownPositionMs}ms")
@@ -1186,8 +1260,70 @@ class PlayerActivity : Activity() {
         loadDetail(manual = true, resumeMs = lastKnownPositionMs)
     }
 
+    private fun refreshAudioToggleButton() {
+        audioToggleButton?.text = if (audioOnlyMode) "🎬 動画に戻す" else "🎵 音声のみ"
+    }
+
+    /** 動画⇔音声のみの一発切替 (0.5.2)。現在位置を保持する。 */
+    private fun toggleAudioOnly() {
+        val pos = runCatching { player?.currentPosition ?: lastKnownPositionMs }
+            .getOrDefault(lastKnownPositionMs)
+        quality = if (audioOnlyMode) {
+            lastVideoQuality
+        } else {
+            if (quality != Quality.AUDIO) lastVideoQuality = quality
+            Quality.AUDIO
+        }
+        Store.setQuality(this, quality)
+        qualityButton.text = "画質: ${quality.label}"
+        DiagLog.log(
+            "player",
+            "音声のみ一発切替 -> ${quality.label} pos=${pos}ms"
+        )
+        Toast.makeText(this, quality.label, Toast.LENGTH_SHORT).show()
+        recoveryAttempts = 0
+        loadDetail(manual = true, resumeMs = pos.coerceAtLeast(0L))
+    }
+
+    private fun isRoundDisplay(): Boolean =
+        runCatching { display?.displayId }.getOrNull() == RoundLaunch.ROUND_DISPLAY_ID
+
+    private fun refreshFullscreenButton() {
+        val button = fullscreenButton ?: return
+        // 全画面はメイン画面だけ。丸画面はフィル表示がその役割。
+        button.visibility = if (isRoundDisplay()) View.GONE else View.VISIBLE
+        button.text = if (fullscreenMode) "⛶ 全画面をやめる" else "⛶ 全画面"
+    }
+
+    /**
+     * メイン画面の全画面モード (0.5.2): 横向き+没入表示で動画を画面いっぱいに。
+     * 丸画面のフィル表示 (円に合わせて切る) とは別物。
+     */
+    private fun setFullscreenMode(enabled: Boolean, reason: String) {
+        if (isRoundDisplay()) {
+            DiagLog.log("player", "丸画面のため全画面モードなし ($reason)")
+            return
+        }
+        fullscreenMode = enabled
+        requestedOrientation = if (enabled) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        Ui.fullscreen(this)
+        DiagLog.log(
+            "player",
+            "全画面モード=${if (enabled) "ON (横向き没入)" else "OFF"} ($reason) ${DiagLog.displayInfo(this)}"
+        )
+        refreshFullscreenButton()
+        showOverlayTemporarily()
+        // 回転後のサイズで映像面を合わせ直す
+        detail?.let { d -> container.post { fitSurface(d.width, d.height) } }
+    }
+
     /** MusicモードUI: サムネイルを大きく、映像面を隠す。 */
     private fun applyAudioOnlyUi(result: VideoDetail) {
+        refreshAudioToggleButton()
         if (audioOnlyMode) {
             surfaceView.visibility = View.GONE
             backgroundThumb.alpha = 1f
@@ -1350,11 +1486,24 @@ class PlayerActivity : Activity() {
         super.onPause()
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // 全画面中は戻る操作で全画面解除だけする (0.5.2)
+        if (fullscreenMode) {
+            setFullscreenMode(false, "戻る操作")
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         CrashLog.currentScreen = "プレイヤー画面"
         Ui.fullscreen(this)
         Ui.forceRoundWindow(this)
+        refreshFullscreenButton()
+        refreshAudioToggleButton()
         DiagLog.log("player", "onResume ${DiagLog.displayInfo(this)}")
         if (backgroundPlaying) {
             // 音声継続から復帰: 映像面を付け直してそのまま再生を続ける

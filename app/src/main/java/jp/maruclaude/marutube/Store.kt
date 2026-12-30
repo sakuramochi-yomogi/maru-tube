@@ -13,6 +13,14 @@ enum class Quality(val label: String, val maxHeight: Int) {
     ;
 
     fun next(): Quality = entries[(ordinal + 1) % entries.size]
+
+    /** 動画画質だけの循環 (0.5.2: 音声のみは一発切替ボタンに分離)。 */
+    fun nextVideo(): Quality = when (this) {
+        P720 -> P480
+        P480 -> P360
+        P360 -> P720
+        AUDIO -> P720
+    }
 }
 
 /** 履歴1件。位置はミリ秒。 */
@@ -38,6 +46,7 @@ object Store {
     private const val KEY_QUALITY = "quality"
     private const val KEY_FILL = "fill_mode"
     private const val KEY_BG_AUDIO = "background_audio"
+    private const val KEY_MUSIC_SEARCH = "music_search_only"
     private const val KEY_HISTORY = "history"
     private const val KEY_PLAYLISTS = "playlists"
     private const val HISTORY_MAX = 50
@@ -73,6 +82,15 @@ object Store {
     fun setBackgroundAudio(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_BG_AUDIO, enabled).apply()
         DiagLog.log("store", "画面OFF音声継続=${if (enabled) "ON" else "OFF"}")
+    }
+
+    /** 音楽のみ検索 (0.5.2)。YouTube Musicの曲検索フィルタを使う。 */
+    fun musicSearchOnly(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_MUSIC_SEARCH, false)
+
+    fun setMusicSearchOnly(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_MUSIC_SEARCH, enabled).apply()
+        DiagLog.log("store", "音楽のみ検索=${if (enabled) "ON" else "OFF"}")
     }
 
     // ---- 履歴 ----

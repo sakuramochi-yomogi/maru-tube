@@ -175,6 +175,23 @@ class RoundActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         column.addView(homeButtons)
+        // 音楽のみ検索の切替 (0.5.2)。音声検索にも効く。設定はメイン画面と共通。
+        column.addView(Ui.button(this, "").apply {
+            fun refresh() {
+                text = "🎵 音楽のみ: " +
+                    if (Store.musicSearchOnly(this@RoundActivity)) "ON" else "OFF"
+            }
+            refresh()
+            setOnClickListener {
+                Store.setMusicSearchOnly(
+                    this@RoundActivity, !Store.musicSearchOnly(this@RoundActivity)
+                )
+                refresh()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+        })
         column.addView(Ui.diagLine(this).apply {
             setPadding(0, Ui.dp(this@RoundActivity, 14f), 0, 0)
         })
@@ -236,8 +253,9 @@ class RoundActivity : Activity() {
 
     private fun doSearch(query: String) {
         lastQuery = query
-        showLoading("検索中\n$query")
-        YouTubeRepository.search(query) { items, error ->
+        val musicOnly = Store.musicSearchOnly(this)
+        showLoading("検索中\n$query" + if (musicOnly) "\n(音楽のみ)" else "")
+        YouTubeRepository.search(query, musicOnly) { items, error ->
             if (isFinishing || isDestroyed) return@search
             if (error != null) {
                 showError(error.summary, "音声/丸画面検索: $query", error.detail) { doSearch(query) }
