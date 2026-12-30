@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.os.Build
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
@@ -64,12 +65,36 @@ object Ui {
         }
 
     /**
+     * ウィンドウ属性の準備 (setContentView前でも安全なものだけ)。
+     * 上部の暗い帯 (表示バーの名残) 対策: バーを透明にし、コントラスト用の
+     * 暗幕 (scrim) を無効化し、ディスプレイカットアウト領域まで描画する。
+     */
+    fun prepareWindow(activity: Activity) {
+        runCatching {
+            val window = activity.window
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams
+                        .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            window.setDecorFitsSystemWindows(false)
+        }
+    }
+
+    /**
      * 丸画面用: ステータスバー等を消して全画面にする。
      * 注意: setContentView前に window.insetsController を触ると
      * DecorView未生成でNPEになる (0.2の再生クラッシュ原因)。
      * 呼び出し側はsetContentView後に呼ぶこと。ここでも例外は握って落とさない。
      */
     fun fullscreen(activity: Activity) {
+        prepareWindow(activity)
         runCatching {
             activity.window.insetsController?.let { controller ->
                 controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
@@ -81,7 +106,10 @@ object Ui {
             @Suppress("DEPRECATION")
             activity.window.decorView.systemUiVisibility =
                 View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
         }
     }
 

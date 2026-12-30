@@ -2,7 +2,7 @@ package jp.maruclaude.marutube
 
 /** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
 object Versions {
-    const val APP = "0.4.1"
+    const val APP = "0.5"
     const val EXTRACTOR = "v0.27.2"
 }
 
@@ -30,6 +30,8 @@ enum class PlaybackKind {
     DASH,
     /** HLSマニフェスト (ライブ/最後のフォールバック) */
     HLS,
+    /** 音声のみ (Musicモード) */
+    AUDIO_ONLY,
 }
 
 data class VideoDetail(
@@ -56,6 +58,8 @@ data class VideoDetail(
     val streamItag: Int? = null,
     /** 分離型音声のitag (403時の診断用。不明ならnull) */
     val audioItag: Int? = null,
+    /** 関連動画 (上下フリックで移動)。取得できない場合は空。 */
+    val related: List<VideoItem> = emptyList(),
 )
 
 fun formatDuration(sec: Long): String {
@@ -80,4 +84,16 @@ fun extractYoutubeUrl(text: String?): String? {
     )
     bare.find(trimmed)?.let { return "https://" + it.value }
     return null
+}
+
+
+/** YouTubeプレイリストURL (list=パラメータ付き) を取り出す。見つからなければnull。 */
+fun extractPlaylistUrl(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    val regex = Regex(
+        """https?://(?:www\.|m\.)?youtube\.com/(?:playlist\?|watch\?)[^\s]*"""
+    )
+    val match = regex.find(text.trim()) ?: return null
+    val url = match.value.trimEnd(')', ']', '」', '。')
+    return if (url.contains("list=")) url else null
 }

@@ -1,6 +1,7 @@
 package jp.maruclaude.marutube
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -28,6 +29,8 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import android.view.GestureDetector
+import android.view.KeyEvent
+import android.view.ScaleGestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -40,6 +43,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.atan2
 import kotlin.math.hypot
 
@@ -55,6 +59,7 @@ class PlayerActivity : Activity() {
         const val EXTRA_URL = "url"
         const val EXTRA_TITLE = "title"
         const val EXTRA_THUMBNAIL = "thumbnail"
+        const val EXTRA_RESUME_MS = "resume_ms"
     }
 
     private lateinit var container: FrameLayout
@@ -93,6 +98,18 @@ class PlayerActivity : Activity() {
     private var lastBufferedProgressAtMs = 0L
     private var heartbeatCount = 0
 
+    // 0.5: 画質/フィル/関連/キュー/Music
+    private var quality: Quality = Quality.P720
+    private var fillMode = false
+    private var audioOnlyMode = false
+    private var initialResumeMs = 0L
+    private var relatedItems: List<VideoItem> = emptyList()
+    private var relatedIndex = -1
+    private val backStack = mutableListOf<VideoItem>()
+    private lateinit var qualityButton: android.widget.Button
+    private lateinit var volumeKeys: VolumeLongPress
+    private val hideOverlayRunnable = Runnable { setOverlayVisible(false) }
+
     private val handler = Handler(Looper.getMainLooper())
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -105,7 +122,27 @@ class PlayerActivity : Activity() {
         super.onCreate(savedInstanceState)
         CrashLog.currentScreen = "プレイヤー画面"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Ui.prepareWindow(this)
         videoUrl = intent?.getStringExtra(EXTRA_URL) ?: ""
+        initialResumeMs = intent?.getLongExtra(EXTRA_RESUME_MS, 0L) ?: 0L
+        quality = Store.quality(this)
+        fillMode = Store.fillMode(this)
+        volumeKeys = VolumeLongPress(
+            this,
+            onLongUp = { navigateNext("音量上長押し") },
+            onLongDown = {
+                DiagLog.log("player", "音量下長押しで一覧へ戻る")
+                finish()
+            },
+        )
+        AudioService.onStopRequest = {
+            runOnUiThread {
+                DiagLog.log("music", "停止要求で一時停止")
+                runCatching { player?.pause() }
+                userPaused = true
+                AudioService.stop(this)
+            }
+        }
         setContentView(buildLayout())
         Ui.fullscreen(this)
         DiagLog.log("player", "onCreate ${DiagLog.displayInfo(this)} host=${DiagLog.hostOf(videoUrl)}")
@@ -115,7 +152,7 @@ class PlayerActivity : Activity() {
         ThumbLoader.load(intent?.getStringExtra(EXTRA_THUMBNAIL)) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
-        loadDetail()
+        loadDetail(resumeMs = initialResumeMs)
     }
 
     private fun buildLayout(): View {
@@ -231,6 +268,22 @@ class PlayerActivity : Activity() {
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
         ).apply { setMargins(0, 0, 0, margin) })
 
+        qualityButton = Ui.button(this, "画質: ${quality.label}").apply {
+            setOnClickListener { cycleQuality() }
+        }
+        overlay.addView(qualityButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.BOTTOM or Gravity.START,
+        ).apply { setMargins(margin, 0, 0, margin) })
+
+        val addListButton = Ui.button(this, "＋リスト").apply {
+            setOnClickListener { showAddToPlaylistDialog() }
+        }
+        overlay.addView(addListButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.BOTTOM or Gravity.END,
+        ).apply { setMargins(0, 0, margin, margin) })
+
         container.addView(
             overlay,
             FrameLayout.LayoutParams(
@@ -307,8 +360,26 @@ class PlayerActivity : Activity() {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                showOverlayTemporarily()
                 togglePlayPause()
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                toggleFillMode("長押し")
+            }
+
+            override fun onFling(
+                e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float,
+            ): Boolean {
+                // 上下フリック: 上=次 (関連/キュー)、下=前
+                if (kotlin.math.abs(velocityY) > 700 &&
+                    kotlin.math.abs(velocityY) > kotlin.math.abs(velocityX) * 1.5
+                ) {
+                    if (velocityY < 0) navigateNext("上フリック") else navigatePrevious("下フリック")
+                    return true
+                }
+                return false
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -326,8 +397,21 @@ class PlayerActivity : Activity() {
             }
         })
 
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    when {
+                        detector.scaleFactor > 1.15f && !fillMode -> toggleFillMode("ピンチアウト")
+                        detector.scaleFactor < 0.87f && fillMode -> toggleFillMode("ピンチイン")
+                    }
+                }
+            },
+        )
         var arcSeeking = false
         container.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (scaleDetector.isInProgress) return@setOnTouchListener true
             val cx = container.width / 2f
             val cy = container.height / 2f
             val radius = minOf(container.width, container.height) / 2f
@@ -375,13 +459,22 @@ class PlayerActivity : Activity() {
             return
         }
         DiagLog.log("player", "動画情報取得開始 manual=$manual resume=${resumeMs}ms")
-        YouTubeRepository.video(videoUrl) { result, error ->
+        YouTubeRepository.video(videoUrl, quality) { result, error ->
             if (isFinishing || isDestroyed) return@video
             if (error != null || result == null) {
                 showError(error?.summary ?: "動画情報の取得に失敗しました", "動画情報取得: $videoUrl", error?.detail)
                 return@video
             }
             detail = result
+            relatedItems = result.related
+            relatedIndex = -1
+            audioOnlyMode = result.playbackKind == PlaybackKind.AUDIO_ONLY
+            DiagLog.log(
+                "player",
+                "関連動画 ${relatedItems.size}件 audioOnly=$audioOnlyMode 画質設定=${quality.label}"
+            )
+            applyAudioOnlyUi(result)
+            saveHistoryNow(resumeMs)
             titleLabel.text = result.title
             metaLabel.text = "${result.uploader} / ${result.streamLabel}" +
                 if (result.isLive) " / LIVE" else ""
@@ -499,7 +592,8 @@ class PlayerActivity : Activity() {
                 .apply { if (!mimeType.isNullOrBlank()) setMimeType(mimeType) }
                 .build()
         return when (videoDetail.playbackKind) {
-            PlaybackKind.PROGRESSIVE -> ProgressiveMediaSource.Factory(factory)
+            PlaybackKind.PROGRESSIVE, PlaybackKind.AUDIO_ONLY ->
+                ProgressiveMediaSource.Factory(factory)
                 .createMediaSource(mediaItem(videoDetail.streamUrl, videoDetail.streamMimeType))
             PlaybackKind.MERGED -> {
                 val videoSource = ProgressiveMediaSource.Factory(factory)
@@ -554,6 +648,11 @@ class PlayerActivity : Activity() {
                     completed = true
                     showBuffering(false)
                     DiagLog.log("player", "再生完了 pos=${lastKnownPositionMs}ms")
+                    saveHistoryNow(lastKnownPositionMs)
+                    if (PlayQueue.hasNext()) {
+                        DiagLog.log("queue", "連続再生で次へ index=${PlayQueue.index + 1}")
+                        navigateNext("連続再生")
+                    }
                     flashIcon("⏹")
                     updateProgress()
                 }
@@ -742,7 +841,12 @@ class PlayerActivity : Activity() {
         val vw = if (videoWidth > 0) videoWidth else detail?.width ?: 16
         val vh = if (videoHeight > 0) videoHeight else detail?.height ?: 9
         if (vw <= 0 || vh <= 0) return
-        val scale = minOf(w.toFloat() / vw, h.toFloat() / vh)
+        // フィット=全体が収まる / フィル=上下(左右)を切って画面いっぱい
+        val scale = if (fillMode) {
+            maxOf(w.toFloat() / vw, h.toFloat() / vh)
+        } else {
+            minOf(w.toFloat() / vw, h.toFloat() / vh)
+        }
         val params = surfaceView.layoutParams as FrameLayout.LayoutParams
         params.width = (vw * scale).toInt()
         params.height = (vh * scale).toInt()
@@ -810,6 +914,7 @@ class PlayerActivity : Activity() {
             // 10秒ごとのハートビート (位置/長さ/先読み/状態) を診断ログへ
             heartbeatCount++
             if (heartbeatCount % 20 == 0) {
+                saveHistoryNow(pos)
                 DiagLog.log(
                     "player",
                     "再生中 pos=${pos}ms duration=${durationMs}ms" +
@@ -851,7 +956,10 @@ class PlayerActivity : Activity() {
         }
         val current = formatDuration((p.currentPosition / 1000).toLong())
         val total = if (p.duration > 0) formatDuration((p.duration / 1000).toLong()) else "--:--"
-        timeLabel.text = "$current / $total"
+        val remaining = if (p.duration > 0) {
+            " (残り -" + formatDuration(((p.duration - p.currentPosition) / 1000).coerceAtLeast(0)) + ")"
+        } else ""
+        timeLabel.text = "$current / $total$remaining"
     }
 
     private fun showError(text: String, operation: String = "再生", detail: String? = null) {
@@ -864,6 +972,167 @@ class PlayerActivity : Activity() {
         errorView.bringToFront()
     }
 
+
+    // ---- 0.5: 表示切替・画質・ナビゲーション・Music ----
+
+    private fun setOverlayVisible(visible: Boolean) {
+        overlay.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    /** 操作時に情報帯を表示し、再生中は4秒で自動的に隠す。 */
+    private fun showOverlayTemporarily() {
+        setOverlayVisible(true)
+        handler.removeCallbacks(hideOverlayRunnable)
+        if (player?.isPlaying == true) {
+            handler.postDelayed(hideOverlayRunnable, 4_000)
+        }
+    }
+
+    private fun toggleFillMode(reason: String) {
+        if (audioOnlyMode) {
+            DiagLog.log("player", "音声のみのためフィル切替なし ($reason)")
+            return
+        }
+        fillMode = !fillMode
+        Store.setFillMode(this, fillMode)
+        DiagLog.log("player", "表示切替 ${if (fillMode) "フィル(全画面)" else "フィット"} ($reason)")
+        flashIcon(if (fillMode) "⛶" else "▣")
+        detail?.let { fitSurface(it.width, it.height) }
+        showOverlayTemporarily()
+    }
+
+    private fun cycleQuality() {
+        quality = quality.next()
+        Store.setQuality(this, quality)
+        qualityButton.text = "画質: ${quality.label}"
+        DiagLog.log("player", "画質切替 -> ${quality.label} pos=${lastKnownPositionMs}ms")
+        Toast.makeText(this, "画質: ${quality.label}", Toast.LENGTH_SHORT).show()
+        recoveryAttempts = 0
+        loadDetail(manual = true, resumeMs = lastKnownPositionMs)
+    }
+
+    /** MusicモードUI: サムネイルを大きく、映像面を隠す。 */
+    private fun applyAudioOnlyUi(result: VideoDetail) {
+        if (audioOnlyMode) {
+            surfaceView.visibility = View.GONE
+            backgroundThumb.alpha = 1f
+            backgroundThumb.scaleType = ImageView.ScaleType.CENTER_CROP
+            titleLabel.textSize = 18f
+            DiagLog.log("music", "Musicモード表示")
+            AudioService.start(this, result.title)
+        } else {
+            surfaceView.visibility = View.VISIBLE
+            backgroundThumb.alpha = 0.35f
+            titleLabel.textSize = 15f
+            AudioService.stop(this)
+        }
+    }
+
+    private fun currentItem(): VideoItem {
+        val d = detail
+        return VideoItem(
+            url = videoUrl,
+            title = d?.title ?: titleLabel.text.toString(),
+            uploader = d?.uploader ?: "",
+            durationSec = d?.durationSec ?: -1,
+            thumbnailUrl = d?.thumbnailUrl,
+            isLive = d?.isLive ?: false,
+        )
+    }
+
+    private fun saveHistoryNow(positionMs: Long) {
+        if (videoUrl.isBlank() || detail == null) return
+        val durationMs = runCatching { player?.duration ?: 0L }.getOrDefault(0L)
+        Store.saveHistory(this, currentItem(), positionMs, durationMs)
+    }
+
+    /** 次へ: キュー優先、無ければ関連動画。 */
+    private fun navigateNext(reason: String) {
+        val queueNext = PlayQueue.next()
+        if (queueNext != null) {
+            PlayQueue.index++
+            DiagLog.log("queue", "次へ ($reason) index=${PlayQueue.index}/${PlayQueue.items.size}")
+            switchTo(queueNext, reason)
+            return
+        }
+        if (relatedItems.isEmpty()) {
+            DiagLog.log("player", "次へ ($reason) だが関連動画が無い")
+            Toast.makeText(this, "関連動画がありません", Toast.LENGTH_SHORT).show()
+            flashIcon("🚫")
+            return
+        }
+        relatedIndex = (relatedIndex + 1).coerceAtMost(relatedItems.lastIndex)
+        DiagLog.log("player", "関連動画へ ($reason) index=$relatedIndex/${relatedItems.size}")
+        switchTo(relatedItems[relatedIndex], reason)
+    }
+
+    /** 前へ: キュー優先、無ければ戻り履歴。 */
+    private fun navigatePrevious(reason: String) {
+        val queuePrev = PlayQueue.previous()
+        if (queuePrev != null) {
+            PlayQueue.index--
+            DiagLog.log("queue", "前へ ($reason) index=${PlayQueue.index}/${PlayQueue.items.size}")
+            switchTo(queuePrev, reason, pushBack = false)
+            return
+        }
+        val prev = backStack.removeLastOrNull()
+        if (prev == null) {
+            DiagLog.log("player", "前へ ($reason) だが戻り先が無い")
+            Toast.makeText(this, "戻る動画がありません", Toast.LENGTH_SHORT).show()
+            flashIcon("🚫")
+            return
+        }
+        DiagLog.log("player", "前の動画へ ($reason)")
+        switchTo(prev, reason, pushBack = false)
+    }
+
+    private fun switchTo(item: VideoItem, reason: String, pushBack: Boolean = true) {
+        saveHistoryNow(lastKnownPositionMs)
+        if (pushBack && videoUrl.isNotBlank() && videoUrl != item.url) {
+            backStack.add(currentItem())
+        }
+        videoUrl = item.url
+        titleLabel.text = item.title
+        metaLabel.text = item.uploader
+        ThumbLoader.load(item.thumbnailUrl) { bitmap ->
+            if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
+        }
+        recoveryAttempts = 0
+        completed = false
+        showOverlayTemporarily()
+        DiagLog.log("player", "動画切替 ($reason) host=${DiagLog.hostOf(item.url)}")
+        loadDetail(resumeMs = 0L)
+    }
+
+    private fun showAddToPlaylistDialog() {
+        val item = currentItem()
+        val lists = Store.playlists(this)
+        val names = lists.map { "${it.name} (${it.items.size}件)" } + "＋ 新しいリストを作る"
+        AlertDialog.Builder(this)
+            .setTitle("再生リストに追加")
+            .setItems(names.toTypedArray()) { _, which ->
+                if (which == lists.size) {
+                    val created = Store.createPlaylist(this, "再生リスト${lists.size + 1}")
+                    Store.addToPlaylist(this, created.id, item)
+                    Toast.makeText(this, "「${created.name}」に追加しました", Toast.LENGTH_SHORT).show()
+                } else {
+                    val added = Store.addToPlaylist(this, lists[which].id, item)
+                    Toast.makeText(
+                        this,
+                        if (added) "「${lists[which].name}」に追加しました" else "既に入っています",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::volumeKeys.isInitialized && volumeKeys.dispatch(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onPause() {
         val p = player
         wasPlayingBeforePause = prepared && runCatching { p?.isPlaying == true }.getOrDefault(false)
@@ -871,7 +1140,14 @@ class PlayerActivity : Activity() {
             "player",
             "onPause pos=${lastKnownPositionMs}ms wasPlaying=$wasPlayingBeforePause"
         )
-        if (wasPlayingBeforePause) runCatching { p?.pause() }
+        saveHistoryNow(lastKnownPositionMs)
+        if (audioOnlyMode && wasPlayingBeforePause && !userPaused) {
+            // Musicモードは画面OFF/裏でも継続 (フォアグラウンドサービスで生存保証)
+            DiagLog.log("music", "裏でも再生継続 pos=${lastKnownPositionMs}ms")
+            detail?.let { AudioService.start(this, it.title) }
+        } else if (wasPlayingBeforePause) {
+            runCatching { p?.pause() }
+        }
         handler.removeCallbacks(progressTicker)
         super.onPause()
     }
@@ -884,12 +1160,17 @@ class PlayerActivity : Activity() {
         if (wasPlayingBeforePause && prepared) {
             runCatching { player?.play() }
             lastProgressAtMs = SystemClock.elapsedRealtime()
+            handler.removeCallbacks(progressTicker)
             handler.post(progressTicker)
         }
+        showOverlayTemporarily()
     }
 
     override fun onDestroy() {
         DiagLog.log("player", "onDestroy pos=${lastKnownPositionMs}ms")
+        saveHistoryNow(lastKnownPositionMs)
+        AudioService.stop(this)
+        if (AudioService.onStopRequest != null) AudioService.onStopRequest = null
         handler.removeCallbacks(progressTicker)
         releasePlayer()
         super.onDestroy()

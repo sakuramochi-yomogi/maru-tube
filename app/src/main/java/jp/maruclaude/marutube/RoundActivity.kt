@@ -18,6 +18,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -42,12 +43,33 @@ class RoundActivity : Activity() {
 
     private lateinit var container: FrameLayout
     private var speechRecognizer: SpeechRecognizer? = null
+    private var carousel: CarouselView? = null
+    private lateinit var volumeKeys: VolumeLongPress
     private var lastQuery: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashLog.currentScreen = "丸画面"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Ui.prepareWindow(this)
+        volumeKeys = VolumeLongPress(
+            this,
+            onLongUp = {
+                // カルーセル表示中は次の候補へ、ホームでは何もしない
+                val c = carousel
+                if (c != null && c.parent != null) {
+                    DiagLog.log("round", "音量上長押しで次の候補")
+                    c.moveBy(+1)
+                } else {
+                    DiagLog.log("round", "音量上長押し (カルーセル外のため無効)")
+                }
+            },
+            onLongDown = {
+                DiagLog.log("round", "音量下長押しでホームへ")
+                carousel = null
+                showHome()
+            },
+        )
         container = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         setContentView(container)
         Ui.fullscreen(this)
@@ -69,9 +91,15 @@ class RoundActivity : Activity() {
         if (!query.isNullOrBlank()) doSearch(query)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::volumeKeys.isInitialized && volumeKeys.dispatch(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onResume() {
         super.onResume()
         CrashLog.currentScreen = "丸画面"
+        Ui.fullscreen(this)
         DiagLog.log("round", "RoundActivity onResume ${DiagLog.displayInfo(this)}")
     }
 
@@ -104,6 +132,7 @@ class RoundActivity : Activity() {
     }
 
     private fun showHome(message: String? = null) {
+        carousel = null
         container.removeAllViews()
         val column = safeColumn()
         column.addView(Ui.label(this, "まるチューブ", 20f, bold = true).apply {
@@ -115,7 +144,7 @@ class RoundActivity : Activity() {
                 setPadding(0, Ui.dp(this@RoundActivity, 6f), 0, 0)
             })
         }
-        val micSize = Ui.dp(this, 132f)
+        val micSize = Ui.dp(this, 104f)
         val mic = Button(this).apply {
             text = "🎤\n音声検索"
             textSize = 18f
@@ -128,6 +157,23 @@ class RoundActivity : Activity() {
             setOnClickListener { startVoiceSearch() }
         }
         column.addView(mic)
+        val homeButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 14f) }
+        }
+        homeButtons.addView(Ui.button(this, "履歴").apply {
+            setOnClickListener { showHistoryCarousel() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        })
+        homeButtons.addView(Ui.button(this, "再生リスト").apply {
+            setOnClickListener { showPlaylistPicker() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        column.addView(homeButtons)
         column.addView(Ui.diagLine(this).apply {
             setPadding(0, Ui.dp(this@RoundActivity, 14f), 0, 0)
         })
@@ -135,6 +181,7 @@ class RoundActivity : Activity() {
     }
 
     private fun showLoading(text: String) {
+        carousel = null
         container.removeAllViews()
         val column = safeColumn()
         column.addView(ProgressBar(this).apply {
@@ -199,13 +246,68 @@ class RoundActivity : Activity() {
         }
     }
 
-    private fun showCarousel(items: List<VideoItem>) {
+    private fun showHistoryCarousel() {
+        val entries = Store.history(this)
+        DiagLog.log("round", "履歴カルーセル ${entries.size}件")
+        if (entries.isEmpty()) {
+            showHome("履歴はまだありません")
+            return
+        }
+        showCarousel(entries.map { it.item }, queueName = "履歴") { item ->
+            entries.firstOrNull { it.item.url == item.url }?.positionMs ?: 0L
+        }
+    }
+
+    private fun showPlaylistPicker() {
+        val lists = Store.playlists(this)
+        DiagLog.log("round", "再生リスト選択 ${lists.size}件")
         container.removeAllViews()
-        val carousel = CarouselView(this, items) { item ->
+        carousel = null
+        val column = safeColumn()
+        column.addView(Ui.label(this, "再生リスト", 18f, bold = true).apply {
+            gravity = Gravity.CENTER
+        })
+        if (lists.isEmpty()) {
+            column.addView(Ui.label(
+                this, "リストはまだありません。メイン画面で作ってください", 13f, Ui.MUTED
+            ).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, Ui.dp(this@RoundActivity, 10f), 0, 0)
+            })
+        }
+        for (list in lists.take(4)) {
+            column.addView(Ui.button(this, "${list.name} (${list.items.size})").apply {
+                setOnClickListener {
+                    if (list.items.isEmpty()) showHome("このリストは空です")
+                    else showCarousel(list.items, queueName = list.name)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+            })
+        }
+        column.addView(Ui.button(this, "⌂ ホーム").apply {
+            setOnClickListener { showHome() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 12f) }
+        })
+        container.addView(column)
+    }
+
+    private fun showCarousel(
+        items: List<VideoItem>,
+        queueName: String = "検索結果",
+        resumeFor: (VideoItem) -> Long = { 0L },
+    ) {
+        container.removeAllViews()
+        val carouselView = CarouselView(this, items) { item ->
+            PlayQueue.set(queueName, items, items.indexOf(item).coerceAtLeast(0))
             val intent = Intent(this, PlayerActivity::class.java).apply {
                 putExtra(PlayerActivity.EXTRA_URL, item.url)
                 putExtra(PlayerActivity.EXTRA_TITLE, item.title)
                 putExtra(PlayerActivity.EXTRA_THUMBNAIL, item.thumbnailUrl)
+                putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeFor(item))
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             }
             val onRound = runCatching { display?.displayId }.getOrNull() ==
@@ -221,8 +323,9 @@ class RoundActivity : Activity() {
                 startActivity(intent)
             }
         }
+        carousel = carouselView
         container.addView(
-            carousel,
+            carouselView,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             ),
@@ -479,6 +582,8 @@ class CarouselView(
         }
         return super.onTouchEvent(event)
     }
+
+    fun moveBy(delta: Int) = move(delta)
 
     private fun move(delta: Int) {
         val next = (index + delta).coerceIn(0, items.lastIndex)

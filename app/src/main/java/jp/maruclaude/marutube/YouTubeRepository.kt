@@ -27,6 +27,7 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
@@ -133,10 +134,14 @@ object YouTubeRepository {
         }
     }
 
-    fun video(url: String, callback: (detail: VideoDetail?, error: AppError?) -> Unit) {
-        DiagLog.log("video", "情報取得開始 host=${DiagLog.hostOf(url)}")
+    fun video(
+        url: String,
+        quality: Quality = Quality.P720,
+        callback: (detail: VideoDetail?, error: AppError?) -> Unit,
+    ) {
+        DiagLog.log("video", "情報取得開始 host=${DiagLog.hostOf(url)} 画質設定=${quality.label}")
         executor.execute {
-            val result = runCatching { videoBlocking(url) }
+            val result = runCatching { videoBlocking(url, quality) }
             result.fold(
                 onSuccess = {
                     DiagLog.log(
@@ -160,6 +165,45 @@ object YouTubeRepository {
         }
     }
 
+    /** YouTubeプレイリスト読み込み。名前と動画一覧を返す。 */
+    fun playlist(
+        url: String,
+        callback: (name: String?, items: List<VideoItem>, error: AppError?) -> Unit,
+    ) {
+        DiagLog.log("playlist", "読み込み開始 host=${DiagLog.hostOf(url)}")
+        executor.execute {
+            val result = runCatching {
+                init()
+                val info = PlaylistInfo.getInfo(ServiceList.YouTube, url)
+                val items = info.relatedItems.map { toVideoItem(it) }
+                (info.name ?: "プレイリスト") to items
+            }
+            result.fold(
+                onSuccess = { DiagLog.log("playlist", "読み込み成功 ${it.second.size}件") },
+                onFailure = {
+                    DiagLog.log("playlist", "読み込み失敗 ${it.javaClass.simpleName}: ${it.message}")
+                },
+            )
+            mainHandler.post {
+                result.fold(
+                    onSuccess = { callback(it.first, it.second, null) },
+                    onFailure = { callback(null, emptyList(), describeError(it)) },
+                )
+            }
+        }
+    }
+
+    private fun toVideoItem(item: StreamInfoItem): VideoItem = VideoItem(
+        url = item.url,
+        title = item.name ?: "(タイトルなし)",
+        uploader = item.uploaderName ?: "",
+        durationSec = item.duration,
+        thumbnailUrl = pickThumbnail(item.thumbnails.map { it.url to it.width }),
+        isLive = item.streamType == StreamType.LIVE_STREAM ||
+            item.streamType == StreamType.AUDIO_LIVE_STREAM,
+        isShort = item.isShortFormContent,
+    )
+
     private fun searchBlocking(query: String): List<VideoItem> {
         init()
         val extractor = ServiceList.YouTube.getSearchExtractor(
@@ -171,18 +215,7 @@ object YouTubeRepository {
         // 先に fetchPage して通信エラーを例外として表面化させる。
         extractor.fetchPage()
         val info = SearchInfo.getInfo(extractor)
-        val items = info.relatedItems.filterIsInstance<StreamInfoItem>().map { item ->
-            VideoItem(
-                url = item.url,
-                title = item.name ?: "(タイトルなし)",
-                uploader = item.uploaderName ?: "",
-                durationSec = item.duration,
-                thumbnailUrl = pickThumbnail(item.thumbnails.map { it.url to it.width }),
-                isLive = item.streamType == StreamType.LIVE_STREAM ||
-                    item.streamType == StreamType.AUDIO_LIVE_STREAM,
-                isShort = item.isShortFormContent,
-            )
-        }
+        val items = info.relatedItems.filterIsInstance<StreamInfoItem>().map { toVideoItem(it) }
         if (items.isEmpty()) {
             val firstError = info.errors.firstOrNull()
             if (firstError != null) throw firstError
@@ -191,7 +224,7 @@ object YouTubeRepository {
         return items
     }
 
-    private fun videoBlocking(url: String): VideoDetail {
+    private fun videoBlocking(url: String, quality: Quality): VideoDetail {
         init()
         val info = StreamInfo.getInfo(ServiceList.YouTube, url)
         val isLive = info.streamType == StreamType.LIVE_STREAM ||
@@ -208,7 +241,30 @@ object YouTubeRepository {
             return detail(info, url, info.hlsUrl, null, PlaybackKind.HLS, "HLS", 0, 0, true)
         }
 
-        chooseMuxed(info.videoStreams)?.let { chosen ->
+        // Musicモード: 音声のみ設定なら音声ストリームだけを選ぶ (ライブは上のHLS優先)
+        if (quality == Quality.AUDIO) {
+            val audioOnly = chooseAudio(info.audioStreams)
+            if (audioOnly != null) {
+                val label = "音声のみ"
+                DiagLog.log(
+                    "video",
+                    "選択方式=AUDIO_ONLY label=$label itag=${audioOnly.itag}" +
+                        " format=${audioOnly.format} delivery=${audioOnly.deliveryMethod}" +
+                        " codec=${audioOnly.codec ?: "不明"} bitrate=${audioOnly.averageBitrate}" +
+                        " host=${DiagLog.hostOf(audioOnly.url)}" +
+                        " client=${safeQueryParam(audioOnly.url, "c") ?: "不明"}" +
+                        " ua=${userAgentForStreamUrl(audioOnly.url).second}"
+                )
+                return detail(
+                    info, url, audioOnly.url!!, null, PlaybackKind.AUDIO_ONLY, label,
+                    0, 0, isLive, audioOnly.format?.mimeType, null,
+                    streamItag = audioOnly.itag,
+                )
+            }
+            DiagLog.log("video", "音声のみ設定だが音声ストリームが無いため通常選択へ")
+        }
+
+        chooseMuxed(info.videoStreams, quality.maxHeight)?.let { chosen ->
             val label = resolutionLabel(chosen) + " 一体型"
             DiagLog.log(
                 "video",
@@ -225,7 +281,7 @@ object YouTubeRepository {
             )
         }
 
-        val videoOnly = chooseVideoOnly(info.videoOnlyStreams)
+        val videoOnly = chooseVideoOnly(info.videoOnlyStreams, quality.maxHeight)
         val audio = chooseAudio(info.audioStreams)
         if (videoOnly != null && audio != null) {
             val label = resolutionLabel(videoOnly) + " 分離型"
@@ -305,6 +361,9 @@ object YouTubeRepository {
         audioMimeType = audioMimeType,
         streamItag = streamItag,
         audioItag = audioItag,
+        related = runCatching {
+            info.relatedItems.filterIsInstance<StreamInfoItem>().map { toVideoItem(it) }
+        }.getOrDefault(emptyList()),
     )
 
     /**
@@ -342,7 +401,7 @@ object YouTubeRepository {
         else stream.resolution?.takeIf { it.isNotBlank() } ?: "画質不明"
 
     /** 一体型: 直接URLで、MP4/WebM/3GPP。720p以下で最大の高さを優先。 */
-    private fun chooseMuxed(streams: List<VideoStream>): VideoStream? {
+    private fun chooseMuxed(streams: List<VideoStream>, maxHeight: Int = 720): VideoStream? {
         val candidates = streams.filter {
             isDirectUrl(it) && it.format in setOf(
                 MediaFormat.MPEG_4, MediaFormat.WEBM, MediaFormat.v3GPP,
@@ -360,7 +419,7 @@ object YouTubeRepository {
             "av01" -> 2
             else -> 3
         }
-        val withinCap = candidates.filter { it.height in 1..720 }
+        val withinCap = candidates.filter { it.height in 1..maxHeight }
         return if (withinCap.isNotEmpty()) {
             withinCap.sortedWith(
                 compareByDescending<VideoStream> { it.height }
@@ -381,12 +440,22 @@ object YouTubeRepository {
      * 分離映像: 720p上限、H.264優先。ただし低解像度AVCより高解像度VP9が
      * 明らかに良い場合はそちらを選ぶよう、コーデックに高さ換算のペナルティを付ける。
      */
-    private fun chooseVideoOnly(streams: List<VideoStream>): VideoStream? {
+    private fun chooseVideoOnly(streams: List<VideoStream>, maxHeight: Int = 720): VideoStream? {
         val candidates = streams.filter {
-            isDirectUrl(it) && it.height in 1..720 &&
+            isDirectUrl(it) && it.height in 1..maxHeight &&
                 it.format in setOf(MediaFormat.MPEG_4, MediaFormat.WEBM)
         }
-        if (candidates.isEmpty()) return null
+        if (candidates.isEmpty()) {
+            // 上限以下の分離映像が無い場合は、直接URLのうち最も低い画質で妥協する
+            val fallback = streams.filter {
+                isDirectUrl(it) && it.height > 0 &&
+                    it.format in setOf(MediaFormat.MPEG_4, MediaFormat.WEBM)
+            }.minByOrNull { it.height }
+            if (fallback != null) {
+                DiagLog.log("video", "上限${maxHeight}p以下の分離映像が無いため${fallback.height}pで妥協")
+            }
+            return fallback
+        }
         fun codecPenalty(s: VideoStream) = when (codecFamily(s.codec)) {
             "avc" -> 0
             "vp9" -> 240

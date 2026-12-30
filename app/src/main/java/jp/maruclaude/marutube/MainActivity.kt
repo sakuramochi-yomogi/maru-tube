@@ -1,6 +1,7 @@
 package jp.maruclaude.marutube
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.hardware.display.DisplayManager
 import android.content.Intent
 import android.graphics.Bitmap
@@ -20,6 +21,7 @@ import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 /** メイン画面 (開いたとき): 検索・URL・結果リスト・丸画面起動。 */
 class MainActivity : Activity() {
@@ -34,6 +36,14 @@ class MainActivity : Activity() {
     private var items: List<VideoItem> = emptyList()
     private var lastQuery: String = ""
 
+    // 0.5: リスト表示モード
+    private enum class Mode { SEARCH, HISTORY, PLAYLISTS, PLAYLIST_ITEMS }
+    private var mode = Mode.SEARCH
+    private var historyEntries: List<HistoryEntry> = emptyList()
+    private var playlists: List<Playlist> = emptyList()
+    private var currentPlaylist: Playlist? = null
+    private lateinit var qualityLabel: TextView
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashLog.currentScreen = "メイン画面"
@@ -46,6 +56,13 @@ class MainActivity : Activity() {
         super.onResume()
         CrashLog.currentScreen = "メイン画面"
         DiagLog.log("main", "onResume ${DiagLog.displayInfo(this)}")
+        if (::qualityLabel.isInitialized) updateQualityLabel()
+        when (mode) {
+            Mode.HISTORY -> showHistory()
+            Mode.PLAYLISTS -> showPlaylists()
+            Mode.PLAYLIST_ITEMS -> currentPlaylist?.let { showPlaylistItems(it.id) }
+            Mode.SEARCH -> {}
+        }
     }
 
     override fun onPause() {
@@ -147,7 +164,7 @@ class MainActivity : Activity() {
             setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
         }
         urlInput = EditText(this).apply {
-            hint = "YouTubeのURLを貼り付け"
+            hint = "YouTubeのURL/プレイリストURLを貼り付け"
             setTextColor(Ui.TEXT)
             setHintTextColor(Ui.MUTED)
             background = Ui.roundedBg(Ui.SURFACE, 12f, this@MainActivity)
@@ -156,11 +173,16 @@ class MainActivity : Activity() {
         }
         val playUrlButton = Ui.button(this, "再生").apply {
             setOnClickListener {
-                val url = extractYoutubeUrl(urlInput.text.toString())
-                if (url == null) {
-                    setError("URL再生", "YouTubeのURLとして読み取れませんでした")
-                } else {
-                    openPlayer(url, null, null)
+                val text = urlInput.text.toString()
+                val playlistUrl = extractPlaylistUrl(text)
+                val url = extractYoutubeUrl(text)
+                when {
+                    playlistUrl != null -> importPlaylist(playlistUrl)
+                    url != null -> {
+                        PlayQueue.clear()
+                        openPlayer(url, null, null)
+                    }
+                    else -> setError("URL再生", "YouTubeのURLとして読み取れませんでした")
                 }
             }
             layoutParams = LinearLayout.LayoutParams(
@@ -192,6 +214,46 @@ class MainActivity : Activity() {
             ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
         }
         root.addView(diagButton)
+
+        // 画質設定 (720/480/360/音声のみ)
+        val qualityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, Ui.dp(this@MainActivity, 10f), 0, 0)
+        }
+        qualityLabel = Ui.label(this, "", 14f, bold = true)
+        qualityRow.addView(qualityLabel)
+        for (q in Quality.entries) {
+            qualityRow.addView(Ui.button(this, q.label).apply {
+                setOnClickListener {
+                    Store.setQuality(this@MainActivity, q)
+                    updateQualityLabel()
+                    setStatus("画質設定: ${q.label}" +
+                        if (q == Quality.AUDIO) " (Musicモード: 音声のみ再生)" else "")
+                    if (q == Quality.AUDIO) requestNotificationPermission()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = Ui.dp(this@MainActivity, 6f) }
+            })
+        }
+        root.addView(qualityRow)
+        updateQualityLabel()
+
+        // 表示切替: 検索結果 / 履歴・続きから / 再生リスト
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
+        fun modeButton(text: String, action: () -> Unit) = Ui.button(this, text).apply {
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        }
+        modeRow.addView(modeButton("検索結果") { showSearchResults() })
+        modeRow.addView(modeButton("履歴・続きから") { showHistory() })
+        modeRow.addView(modeButton("再生リスト") { showPlaylists() })
+        root.addView(modeRow)
 
         progress = ProgressBar(this).apply {
             visibility = View.GONE
@@ -225,9 +287,10 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
-            setOnItemClickListener { _, _, position, _ ->
-                val item = items.getOrNull(position) ?: return@setOnItemClickListener
-                openPlayer(item.url, item.title, item.thumbnailUrl)
+            setOnItemClickListener { _, _, position, _ -> onListItemClick(position) }
+            setOnItemLongClickListener { _, _, position, _ ->
+                onListItemLongClick(position)
+                true
             }
         }
         root.addView(listView)
@@ -254,6 +317,7 @@ class MainActivity : Activity() {
             if (error != null) {
                 setError("検索: $query", "検索に失敗: ${error.summary}", error.detail)
             } else {
+                mode = Mode.SEARCH
                 items = results
                 listView.adapter = ResultAdapter()
                 setStatus("${results.size}件 (タップで再生)")
@@ -311,13 +375,190 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openPlayer(url: String, title: String?, thumbnailUrl: String?) {
-        DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)}")
+    private fun openPlayer(
+        url: String, title: String?, thumbnailUrl: String?, resumeMs: Long = 0L,
+    ) {
+        DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)} resume=${resumeMs}ms")
         startActivity(Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_URL, url)
             putExtra(PlayerActivity.EXTRA_TITLE, title)
             putExtra(PlayerActivity.EXTRA_THUMBNAIL, thumbnailUrl)
+            putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
         })
+    }
+
+    private fun updateQualityLabel() {
+        qualityLabel.text = "画質: ${Store.quality(this).label}"
+    }
+
+    private fun requestNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2001
+            )
+        }
+    }
+
+    // ---- 0.5: 履歴・再生リスト表示 ----
+
+    private fun showSearchResults() {
+        mode = Mode.SEARCH
+        listView.adapter = ResultAdapter()
+        setStatus(if (items.isEmpty()) "検索結果はまだありません" else "${items.size}件 (タップで再生、長押しでリスト追加)")
+    }
+
+    private fun showHistory() {
+        mode = Mode.HISTORY
+        historyEntries = Store.history(this)
+        items = historyEntries.map { it.item }
+        listView.adapter = ResultAdapter()
+        setStatus(
+            if (historyEntries.isEmpty()) "履歴はまだありません"
+            else "履歴 ${historyEntries.size}件 (タップで続きから、長押しで削除)"
+        )
+        DiagLog.log("main", "履歴表示 ${historyEntries.size}件")
+    }
+
+    private fun showPlaylists() {
+        mode = Mode.PLAYLISTS
+        playlists = Store.playlists(this)
+        items = playlists.map {
+            VideoItem("", "📃 ${it.name}", "${it.items.size}件", -1, it.items.firstOrNull()?.thumbnailUrl)
+        }
+        listView.adapter = ResultAdapter()
+        setStatus("再生リスト ${playlists.size}件 (タップで開く、長押しで削除。作成は動画の長押しから)")
+        DiagLog.log("main", "再生リスト一覧 ${playlists.size}件")
+    }
+
+    private fun showPlaylistItems(id: String) {
+        val list = Store.playlists(this).firstOrNull { it.id == id }
+        if (list == null) {
+            showPlaylists()
+            return
+        }
+        mode = Mode.PLAYLIST_ITEMS
+        currentPlaylist = list
+        items = list.items
+        listView.adapter = ResultAdapter()
+        setStatus("📃 ${list.name} ${list.items.size}件 (タップで連続再生、長押しで削除)")
+        DiagLog.log("main", "リスト表示 件数=${list.items.size}")
+    }
+
+    private fun onListItemClick(position: Int) {
+        when (mode) {
+            Mode.SEARCH -> {
+                val item = items.getOrNull(position) ?: return
+                PlayQueue.set("検索結果", items, position)
+                openPlayer(item.url, item.title, item.thumbnailUrl)
+            }
+            Mode.HISTORY -> {
+                val entry = historyEntries.getOrNull(position) ?: return
+                PlayQueue.set("履歴", items, position)
+                DiagLog.log("main", "続きから再生 pos=${entry.positionMs}ms")
+                openPlayer(entry.item.url, entry.item.title, entry.item.thumbnailUrl, entry.positionMs)
+            }
+            Mode.PLAYLISTS -> {
+                val list = playlists.getOrNull(position) ?: return
+                showPlaylistItems(list.id)
+            }
+            Mode.PLAYLIST_ITEMS -> {
+                val item = items.getOrNull(position) ?: return
+                PlayQueue.set(currentPlaylist?.name ?: "再生リスト", items, position)
+                openPlayer(item.url, item.title, item.thumbnailUrl)
+            }
+        }
+    }
+
+    private fun onListItemLongClick(position: Int) {
+        when (mode) {
+            Mode.SEARCH, Mode.PLAYLIST_ITEMS -> {
+                val item = items.getOrNull(position) ?: return
+                if (mode == Mode.PLAYLIST_ITEMS) {
+                    AlertDialog.Builder(this)
+                        .setTitle(item.title)
+                        .setItems(arrayOf("再生リストに追加", "このリストから削除")) { _, which ->
+                            if (which == 0) showAddToPlaylistDialog(item)
+                            else {
+                                currentPlaylist?.let {
+                                    Store.removeFromPlaylist(this, it.id, item.url)
+                                    showPlaylistItems(it.id)
+                                }
+                            }
+                        }
+                        .show()
+                } else {
+                    showAddToPlaylistDialog(item)
+                }
+            }
+            Mode.HISTORY -> {
+                val entry = historyEntries.getOrNull(position) ?: return
+                AlertDialog.Builder(this)
+                    .setTitle(entry.item.title)
+                    .setItems(arrayOf("履歴から削除", "履歴を全部削除", "再生リストに追加")) { _, which ->
+                        when (which) {
+                            0 -> { Store.removeHistory(this, entry.item.url); showHistory() }
+                            1 -> { Store.clearHistory(this); showHistory() }
+                            2 -> showAddToPlaylistDialog(entry.item)
+                        }
+                    }
+                    .show()
+            }
+            Mode.PLAYLISTS -> {
+                val list = playlists.getOrNull(position) ?: return
+                AlertDialog.Builder(this)
+                    .setTitle(list.name)
+                    .setMessage("この再生リストを削除しますか？")
+                    .setPositiveButton("削除") { _, _ ->
+                        Store.deletePlaylist(this, list.id)
+                        showPlaylists()
+                    }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showAddToPlaylistDialog(item: VideoItem) {
+        val lists = Store.playlists(this)
+        val names = lists.map { "${it.name} (${it.items.size}件)" } + "＋ 新しいリストを作る"
+        AlertDialog.Builder(this)
+            .setTitle("再生リストに追加")
+            .setItems(names.toTypedArray()) { _, which ->
+                if (which == lists.size) {
+                    val created = Store.createPlaylist(this, "再生リスト${lists.size + 1}")
+                    Store.addToPlaylist(this, created.id, item)
+                    Toast.makeText(this, "「${created.name}」に追加しました", Toast.LENGTH_SHORT).show()
+                } else {
+                    val added = Store.addToPlaylist(this, lists[which].id, item)
+                    Toast.makeText(
+                        this,
+                        if (added) "「${lists[which].name}」に追加しました" else "既に入っています",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun importPlaylist(url: String) {
+        progress.visibility = View.VISIBLE
+        setStatus("プレイリスト読み込み中…")
+        YouTubeRepository.playlist(url) { name, playlistItems, error ->
+            progress.visibility = View.GONE
+            if (error != null || name == null) {
+                setError("プレイリスト読み込み", "読み込みに失敗: ${error?.summary}", error?.detail)
+            } else if (playlistItems.isEmpty()) {
+                setError("プレイリスト読み込み", "プレイリストに動画がありませんでした")
+            } else {
+                val created = Store.createPlaylist(this, name, playlistItems)
+                setStatus("「$name」(${playlistItems.size}件) を取り込みました")
+                showPlaylistItems(created.id)
+            }
+        }
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -386,6 +627,10 @@ class MainActivity : Activity() {
                 append("  ")
                 append(if (item.isLive) "LIVE" else formatDuration(item.durationSec))
                 if (item.isShort) append("  Shorts")
+                if (mode == Mode.HISTORY) {
+                    val pos = historyEntries.getOrNull(position)?.positionMs ?: 0L
+                    if (pos > 0) append("  ▶ ${formatDuration(pos / 1000)}から")
+                }
             }
             texts.addView(Ui.label(this@MainActivity, meta, 12f, Ui.MUTED))
             row.addView(texts)

@@ -111,6 +111,26 @@ DIAG_OK=0
 if grep -q "診断をコピー" artifacts/01-launch.xml; then DIAG_OK=1; fi
 echo "diagnostics copy button present: $DIAG_OK"
 
+# --- 0.5 UI存在確認: 履歴/再生リスト/画質設定 ---
+UI05_OK=1
+for label in "履歴・続きから" "再生リスト" "画質:" "音声のみ"; do
+  if grep -q "$label" artifacts/01-launch.xml; then
+    echo "0.5 UI present: $label"
+  else
+    echo "::error::0.5 UI missing on main screen: $label"
+    UI05_OK=0
+  fi
+done
+# 履歴画面を開いて確認して戻る
+HIST_POS=$(center_of artifacts/01-launch.xml "履歴・続きから")
+if [ -n "$HIST_POS" ]; then
+  adb shell input tap $HIST_POS
+  sleep 3
+  dump_ui "01d-history.xml"
+  shot "01d-history.png"
+  grep -o 'text="履歴[^"]*"' artifacts/01d-history.xml | head -3 || true
+fi
+
 ROUND_OUTCOME="not-tried"
 POS=$(center_of artifacts/01-launch.xml "● 丸画面で開く")
 if [ -z "$POS" ]; then
@@ -288,6 +308,10 @@ grep -o 'text="[^"]*"' artifacts/04-player.xml 2>/dev/null | head -20 || true
 FAIL=0
 if [ "$DIAG_OK" != "1" ]; then
   echo "::error::diagnostics copy button (診断をコピー) not found on main screen"
+  FAIL=1
+fi
+if [ "${UI05_OK:-0}" != "1" ]; then
+  echo "::error::0.5 UI (履歴/再生リスト/画質) missing on main screen"
   FAIL=1
 fi
 case "$ROUND_OUTCOME" in
