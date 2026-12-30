@@ -35,7 +35,13 @@
   APK内publicsuffixes.gz・dex含有確認。依存はfetch-deps.shでsha256照合済み
   (29件OK)。APK 5,681,257 bytes、
   sha256 `19f68b1f3623b32f5e32f978f97ef8d9bbfeae24ab609da7667449a07d4e4e60`。
-- GitHub Actionsエミュレータテスト結果はpush後に追記する。
+- 非公開GitHub push済み (commit 91e75b2、private読み戻し確認済み)。
+  GitHub Actionsエミュレータテスト成功 (run 52840509784): 起動、設定
+  折りたたみ、履歴、再生リスト画面のシャッフル/リピート切替表示、丸画面
+  フォールバック、検索20件 (次ページ有)、プレイヤー到達 (シャッフル/リピート
+  ボタン表示確認)、FATALなし。再生はbot判定
+  (SignInConfirmNotBotException) で情報取得前に止まりエラー表示確認まで。
+  メニュー位置・タップ挙動・シャッフル/リピートの実効は実機確認待ち。
 
 ## 0.6 (2026-12-31) 画面移行で再生継続+検索追加読み込み+メイン画面改善
 
