@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # GitHub Actions エミュレータ上でのスモークテスト。
-# 最新APKをインストールし、メイン画面起動→検索("test")までを自動操作する。
-# 判定: publicsuffixes エラーや FATAL EXCEPTION が出たら失敗。
-# YouTube側要因 (bot判定等) の検索失敗は、内容を表示した上で失敗にはしない
+# 最新APKをインストールし、メイン画面起動→検索("test")→1件目タップ→
+# 再生画面到達までを自動操作する (0.2.1で再生フェーズ追加)。
+# 判定: publicsuffixes エラー / FATAL EXCEPTION / プロセス死亡 /
+#       再生画面に到達しない場合は失敗。
+# YouTube側要因 (bot判定等) の検索・再生失敗は、エラー表示が正しく
+# 出ていれば内容を表示した上で失敗にはしない
 # (エミュレータはデータセンターIPのため弾かれる可能性がある)。
 set -u
 mkdir -p artifacts
@@ -33,6 +36,45 @@ for node in re.findall(r"<node[^>]*>", xml):
         x1, y1, x2, y2 = map(int, bounds.groups())
         print(f"{(x1 + x2) // 2} {(y1 + y2) // 2}")
         break
+PY
+}
+
+# 検索結果リスト1件目のタップ座標 (ListView上端+少し下)
+first_result_pos() {
+  python3 - "$1" <<'PY'
+import re, sys
+xml = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for node in re.findall(r"<node[^>]*>", xml):
+    cls = re.search(r'class="([^"]*)"', node)
+    bounds = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+    if cls and cls.group(1) == "android.widget.ListView" and bounds:
+        x1, y1, x2, y2 = map(int, bounds.groups())
+        print(f"{(x1 + x2) // 2} {y1 + min(120, max(40, (y2 - y1) // 10))}")
+        break
+PY
+}
+# プレイヤー画面の状態をUI階層から判定: playing:<時刻> / player-error /
+# loading / player (到達したが時刻なし) / other
+player_state() {
+  python3 - "$1" <<'PY'
+import re, sys
+xml = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+texts = re.findall(r'text="([^"]*)"', xml)
+joined = "\n".join(texts)
+if "再生できませんでした" in joined:
+    print("player-error")
+    sys.exit()
+for t in texts:
+    m = re.fullmatch(r"(\d+:\d+(?::\d+)?) / (.+)", t.strip())
+    if m:
+        print(f"playing:{m.group(1)}")
+        sys.exit()
+if "読み込み中" in joined:
+    print("loading")
+elif "戻る" in joined:
+    print("player")
+else:
+    print("other")
 PY
 }
 
@@ -79,11 +121,56 @@ for i in $(seq 1 9); do
   echo "waiting for search... ($i)"
 done
 shot "03-search.png"
-adb logcat -d > artifacts/logcat.txt 2>/dev/null || true
+adb logcat -d > artifacts/logcat-search.txt 2>/dev/null || true
 
 echo "=== search outcome: $OUTCOME ==="
 grep -o 'text="[^"]*件 (タップで再生)"' artifacts/03-search.xml || true
 grep -o 'text="検索に失敗[^"]*"' artifacts/03-search.xml || true
+
+# --- 再生フェーズ: 検索結果1件目をタップして再生画面を待つ (最大90秒) ---
+PLAY_OUTCOME="skipped"
+PLAY_TIME=""
+if [ "$OUTCOME" = "results" ]; then
+  POS=$(first_result_pos artifacts/03-search.xml)
+  if [ -z "$POS" ]; then
+    echo "::error::result list not found in UI hierarchy"
+    PLAY_OUTCOME="no-list"
+  else
+    echo "tapping first result at $POS"
+    adb shell input tap $POS
+    PLAY_OUTCOME="timeout"
+    for i in $(seq 1 9); do
+      sleep 10
+      dump_ui "04-player.xml"
+      STATE=$(player_state artifacts/04-player.xml)
+      echo "waiting for playback... ($i) state=$STATE"
+      case "$STATE" in
+        playing:*)
+          PLAY_TIME="${STATE#playing:}"
+          if [ "$PLAY_TIME" != "0:00" ]; then PLAY_OUTCOME="playing"; break; fi
+          PLAY_OUTCOME="playing-zero"
+          ;;
+        player-error) PLAY_OUTCOME="player-error"; break ;;
+        loading) PLAY_OUTCOME="loading" ;;
+        player) PLAY_OUTCOME="player" ;;
+        other)
+          if ! adb shell pidof "$PKG" >/dev/null 2>&1; then
+            PLAY_OUTCOME="crashed"; break
+          fi
+          ;;
+      esac
+    done
+    shot "04-player.png"
+    # 時刻が進むかもう一度見る
+    sleep 6
+    dump_ui "05-player.xml"
+    shot "05-player.png"
+    echo "player state after +6s: $(player_state artifacts/05-player.xml)"
+  fi
+fi
+adb logcat -d > artifacts/logcat.txt 2>/dev/null || true
+echo "=== playback outcome: $PLAY_OUTCOME (time=$PLAY_TIME) ==="
+grep -o 'text="[^"]*"' artifacts/04-player.xml 2>/dev/null | head -20 || true
 
 FAIL=0
 if grep -qi "publicsuffixes" artifacts/03-search.xml artifacts/logcat.txt; then
@@ -96,11 +183,24 @@ if grep -q "FATAL EXCEPTION" artifacts/logcat.txt; then
   FAIL=1
 fi
 if ! adb shell pidof "$PKG" >/dev/null 2>&1; then
-  echo "::error::app process is not running after search"
+  echo "::error::app process is not running after playback phase"
   FAIL=1
 fi
 if [ "$OUTCOME" = "timeout" ]; then
   echo "::warning::search did not finish within 90s (outcome unknown)"
 fi
+case "$PLAY_OUTCOME" in
+  playing)
+    echo "playback confirmed: time label reached $PLAY_TIME" ;;
+  playing-zero)
+    echo "::warning::player reached and time label shown but stayed 0:00 (buffering?)" ;;
+  player-error)
+    echo "::warning::player showed error screen (see 04-player.xml; may be emulator/YouTube-side factor)" ;;
+  skipped)
+    echo "::warning::playback phase skipped (search outcome=$OUTCOME)" ;;
+  *)
+    echo "::error::playback did not reach playing/error state: $PLAY_OUTCOME"
+    FAIL=1 ;;
+esac
 echo "artifacts:"; ls -l artifacts/
 exit $FAIL
