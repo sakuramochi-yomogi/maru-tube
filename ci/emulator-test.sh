@@ -301,10 +301,15 @@ if grep -qi "publicsuffixes" artifacts/03-search.xml artifacts/logcat.txt; then
   echo "::error::publicsuffixes error still present (0.1 bug not fixed)"
   FAIL=1
 fi
-if grep -q "FATAL EXCEPTION" artifacts/logcat.txt; then
+# FATALは自アプリのプロセスのものだけ失敗にする (エミュレータ同梱アプリの
+# クラッシュ、例: GmailのFATALで0.4.1 run 52764103132 が落ちたため)
+if grep -A 1 "FATAL EXCEPTION" artifacts/logcat.txt | grep -q "Process: $PKG"; then
   echo "::error::app crashed (FATAL EXCEPTION in logcat)"
   grep -A 20 "FATAL EXCEPTION" artifacts/logcat.txt | head -40
   FAIL=1
+elif grep -q "FATAL EXCEPTION" artifacts/logcat.txt; then
+  echo "::warning::FATAL EXCEPTION in another process (not $PKG), ignored:"
+  grep -A 1 "FATAL EXCEPTION" artifacts/logcat.txt | grep "Process:" | sort -u || true
 fi
 if ! adb shell pidof "$PKG" >/dev/null 2>&1; then
   echo "::error::app process is not running after playback phase"
