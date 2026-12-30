@@ -80,6 +80,8 @@ PY
 
 adb wait-for-device
 adb shell settings put global window_animation_scale 0 || true
+# 全画面 (immersive) 初回確認ダイアログ "Viewing full screen / Got it" を抑止
+adb shell settings put secure immersive_mode_confirmations confirmed || true
 adb install -r "$APK" || { echo "::error::APK install failed"; exit 1; }
 adb logcat -c || true
 adb shell am start -n "$PKG/.MainActivity"
@@ -142,6 +144,14 @@ if [ "$OUTCOME" = "results" ]; then
     for i in $(seq 1 9); do
       sleep 10
       dump_ui "04-player.xml"
+      # immersive確認ダイアログが出ていたら閉じる
+      GOTIT=$(center_of artifacts/04-player.xml "Got it")
+      if [ -n "$GOTIT" ]; then
+        echo "dismissing immersive dialog at $GOTIT"
+        adb shell input tap $GOTIT
+        sleep 2
+        dump_ui "04-player.xml"
+      fi
       STATE=$(player_state artifacts/04-player.xml)
       echo "waiting for playback... ($i) state=$STATE"
       case "$STATE" in
