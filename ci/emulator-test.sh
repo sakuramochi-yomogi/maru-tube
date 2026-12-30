@@ -366,6 +366,16 @@ echo "=== stream inventory in diagnostics ==="
 grep -E "ストリーム在庫|在庫\[|選択方式=" artifacts/diag-logcat.txt || echo "(no stream inventory log)"
 echo "=== playback outcome: $PLAY_OUTCOME (time=$PLAY_TIME) ==="
 grep -o 'text="[^"]*"' artifacts/04-player.xml 2>/dev/null | head -20 || true
+# 0.6.2: プレイヤー下部コントロールバー (音声のみ/画質/シャッフル/シークバー) の存在確認
+PLAYER_UI_OK=1
+for label in "音声のみ" "画質:" "シャッフル" "android.widget.SeekBar"; do
+  if grep -q "$label" artifacts/04-player.xml artifacts/05-player.xml 2>/dev/null; then
+    echo "player controls present: $label"
+  else
+    echo "player controls missing: $label"
+    PLAYER_UI_OK=0
+  fi
+done
 
 FAIL=0
 if [ "$DIAG_OK" != "1" ]; then
@@ -374,6 +384,10 @@ if [ "$DIAG_OK" != "1" ]; then
 fi
 if [ "${UI05_OK:-0}" != "1" ]; then
   echo "::error::0.5 UI (履歴/再生リスト/画質) missing on main screen"
+  FAIL=1
+fi
+if [ "$PLAY_OUTCOME" != "skipped" ] && [ "${PLAYER_UI_OK:-0}" != "1" ]; then
+  echo "::error::player controls (音声のみ/画質/シャッフル/SeekBar) missing"
   FAIL=1
 fi
 case "$ROUND_OUTCOME" in

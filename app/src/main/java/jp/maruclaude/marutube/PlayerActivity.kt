@@ -208,6 +208,11 @@ class PlayerActivity : Activity() {
     private var backButton: android.widget.Button? = null
     private var addListButton: android.widget.Button? = null
     private var diagLineView: TextView? = null
+    /** 下部コントロールバー (0.6.2): 時間/シークバー/ボタンを1か所にまとめる。 */
+    private lateinit var bottomControls: LinearLayout
+    private lateinit var buttonRowA: LinearLayout
+    private lateinit var buttonRowB: LinearLayout
+    private var controlsLayoutMode: String = ""
     /** メニュー (コントロール) が表示中か (0.6.1 YouTube式タップ判定用)。 */
     private var overlayVisible = true
     private lateinit var volumeKeys: VolumeLongPress
@@ -291,7 +296,7 @@ class PlayerActivity : Activity() {
             refreshTransferButton()
             refreshFullscreenButton()
             refreshShuffleRepeatButtons()
-            applyBottomMargins()
+            applyOverlayLayout()
             showOverlayTemporarily()
             return
         }
@@ -314,7 +319,7 @@ class PlayerActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         Ui.forceRoundWindow(this)
         refreshFullscreenButton()
-        container.post { applyBottomMargins() }
+        container.post { applyOverlayLayout() }
         DiagLog.log(
             "player",
             "構成変更 ${DiagLog.displayInfo(this)}" + if (fullscreenMode) " 全画面中" else ""
@@ -423,10 +428,6 @@ class PlayerActivity : Activity() {
             gravity = Gravity.CENTER
             setShadowLayer(6f, 0f, 2f, Color.BLACK)
         }
-        overlay.addView(timeLabel, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ))
 
         bufferingLabel = Ui.label(this, "", 13f, Ui.ACCENT, bold = true).apply {
             gravity = Gravity.CENTER
@@ -450,52 +451,34 @@ class PlayerActivity : Activity() {
                 if (fullscreenMode) setFullscreenMode(false, "戻るボタン") else finish()
             }
         }
-        overlay.addView(backButton, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ))
 
+        backButton?.contentDescription = "戻る"
         qualityButton = Ui.button(this, "画質: ${quality.label}").apply {
             setOnClickListener { cycleQuality() }
         }
-        overlay.addView(qualityButton, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
-            Gravity.BOTTOM or Gravity.START,
-        ))
 
+        qualityButton.contentDescription = "画質"
         addListButton = Ui.button(this, "＋リスト").apply {
             setOnClickListener { showAddToPlaylistDialog() }
         }
-        overlay.addView(addListButton, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
-            Gravity.BOTTOM or Gravity.END,
-        ))
 
+        addListButton?.contentDescription = "リストに追加"
         // 音声のみ⇔動画の一発切替 (0.5.2)。画質ボタンの循環連打は不要。
         audioToggleButton = Ui.button(this, "").apply {
             setOnClickListener { toggleAudioOnly() }
         }
-        overlay.addView(audioToggleButton, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
-            Gravity.BOTTOM or Gravity.START,
-        ))
+        audioToggleButton?.contentDescription = "音声のみ切替"
         refreshAudioToggleButton()
 
-        // シャッフル/リピート切替 (0.6.1)。音声のみボタンと同じ段に並べる。
+        // シャッフル/リピート切替 (0.6.1)。
         shuffleButton = Ui.button(this, "").apply {
             setOnClickListener { toggleShuffle() }
         }
-        overlay.addView(shuffleButton, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ))
         repeatButton = Ui.button(this, "").apply {
             setOnClickListener { toggleRepeat() }
         }
-        overlay.addView(repeatButton, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
-            Gravity.BOTTOM or Gravity.END,
-        ))
+        shuffleButton?.contentDescription = "シャッフル"
+        repeatButton?.contentDescription = "リピート"
         refreshShuffleRepeatButtons()
 
         // メイン画面の全画面 (横向き没入、0.5.2)。丸画面では出さない。
@@ -552,7 +535,27 @@ class PlayerActivity : Activity() {
                 }
             })
         }
-        overlay.addView(seekBar, FrameLayout.LayoutParams(
+        // 下部コントロールバー (0.6.2): 時間表示→シークバー→ボタン段の順で
+        // 画面下部にまとめる。以前は各ボタンが画面幅基準の余白で散らばり、
+        // 横向き全画面ではシークバーが画面中央に来ていた。
+        buttonRowA = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        buttonRowB = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bottomControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(timeLabel, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+            addView(seekBar, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@PlayerActivity, 30f),
+            ))
+            addView(buttonRowA, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+            addView(buttonRowB, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(this@PlayerActivity, 4f) })
+        }
+        overlay.addView(bottomControls, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
         ))
@@ -624,7 +627,7 @@ class PlayerActivity : Activity() {
             ),
         )
 
-        applyBottomMargins()
+        applyOverlayLayout()
         installGestures()
         return container
     }
@@ -1432,57 +1435,206 @@ class PlayerActivity : Activity() {
     }
 
     /**
-     * 下部メニュー群の余白 (0.6.1)。丸画面では動画に被らないよう
-     * 下部クラスタ全体を少し下げ、段の間隔も詰める。上部は現状維持。
-     * 円の縁で切れない範囲に留めるため、下げ幅は14dpまで。
-     * 画面移行でdisplayが変わっても寄せ直せるよう、表示のたびに呼ぶ。
+     * プレイヤーメニューの配置 (0.6.2)。
+     *
+     * 以前は各ボタンに画面幅の13%を余白として付けていたため、横向き
+     * 全画面では余白が巨大化し、シークバーが画面中央、ボタンが全体に
+     * 散らばっていた。下部は1つのコントロールバー (時間表示→シークバー→
+     * ボタン段) として画面下部にまとめ、余白はdp固定にする。
+     *
+     * - メイン全画面 (横向き): ボタン6個を1段に並べ、シークバーはその
+     *   すぐ上。タイトルは左右の上部ボタンと被らない余白を取る。
+     * - メイン通常 (縦): ボタン2段、シークバーは段のすぐ上。
+     * - 丸画面: 上部は現状維持。下部は小さなチップ2段を円の下部
+     *   (フィット表示の動画下端より下) に収め、動画への被りを最小化。
+     *
+     * 画面移行・回転でdisplayや向きが変わっても寄せ直せるよう、
+     * onCreate/onResume/構成変更/全画面切替のたびに呼ぶ。
      */
-    private fun applyBottomMargins() {
-        if (!::container.isInitialized) return
-        val width = container.width.takeIf { it > 0 }
-            ?: resources.displayMetrics.widthPixels
-        val margin = (width * 0.13f).toInt()
+    private fun applyOverlayLayout() {
+        if (!::container.isInitialized || !::bottomControls.isInitialized) return
         val round = isRoundDisplay()
-        val base = if (round) {
-            (margin - Ui.dp(this, 14f)).coerceAtLeast(Ui.dp(this, 10f))
-        } else {
-            margin
+        val fullscreen = !round && fullscreenMode
+        val mode = when {
+            round -> "round"
+            fullscreen -> "fullscreen"
+            else -> "main"
         }
+
+        // ボタン段の組み替え (モードが変わったときだけ付け替える)
+        if (mode != controlsLayoutMode) {
+            controlsLayoutMode = mode
+            val rows: List<Pair<LinearLayout, List<android.widget.Button?>>> = if (fullscreen) {
+                listOf(
+                    buttonRowA to listOf(
+                        backButton, audioToggleButton, shuffleButton,
+                        repeatButton, qualityButton, addListButton,
+                    ),
+                    buttonRowB to emptyList(),
+                )
+            } else {
+                listOf(
+                    buttonRowA to listOf(audioToggleButton, shuffleButton, repeatButton),
+                    buttonRowB to listOf(qualityButton, backButton, addListButton),
+                )
+            }
+            for ((row, buttons) in rows) {
+                row.removeAllViews()
+                row.visibility = if (buttons.isEmpty()) View.GONE else View.VISIBLE
+                for (button in buttons) {
+                    button ?: continue
+                    (button.parent as? ViewGroup)?.removeView(button)
+                    row.addView(button, LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                    ).apply {
+                        marginStart = Ui.dp(this@PlayerActivity, 3f)
+                        marginEnd = Ui.dp(this@PlayerActivity, 3f)
+                    })
+                }
+            }
+        }
+
+        // ボタンの大きさ・文字 (丸画面は小さいチップ)
+        val buttonHeight = Ui.dp(this, if (round) 36f else 44f)
+        val buttonTextSize = if (round) 12f else 13.5f
+        val alpha = if (round) 0.92f else 1f
+        listOf(
+            qualityButton, backButton, addListButton,
+            audioToggleButton, shuffleButton, repeatButton,
+        ).forEach { button ->
+            button ?: return@forEach
+            button.alpha = alpha
+            button.minHeight = 0
+            button.textSize = buttonTextSize
+            button.setPadding(
+                Ui.dp(this, if (round) 4f else 10f), 0,
+                Ui.dp(this, if (round) 4f else 10f), 0,
+            )
+            (button.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+                params.height = buttonHeight
+                button.layoutParams = params
+            }
+        }
+        backButton?.text = if (round) "⌂" else "⌂ 戻る"
+        addListButton?.text = if (round) "＋" else "＋リスト"
+        refreshQualityButton()
+        refreshAudioToggleButton()
+        refreshShuffleRepeatButtons()
+
+        // シークバーはメイン画面 (縦・全画面とも) で下部バー内、
+        // アークは丸画面だけ。
+        seekBar?.visibility = if (round) View.GONE else View.VISIBLE
+        arcView.visibility = if (round) View.VISIBLE else View.GONE
+        timeLabel.gravity = if (round) Gravity.CENTER else Gravity.START
+        timeLabel.textSize = if (round) 11.5f else 13f
+        timeLabel.setPadding(Ui.dp(this, if (round) 0f else 6f), 0, 0, 0)
+
+        // 下部バーの位置と幅
+        val barParams = bottomControls.layoutParams as FrameLayout.LayoutParams
+        if (round) {
+            // 内接正方形 (約329px) に収まる幅で、円の下部に置く
+            barParams.width = 336
+            barParams.setMargins(0, 0, 0, 24)
+            bottomControls.background = null
+            bottomControls.setPadding(0, 0, 0, 0)
+        } else {
+            barParams.width = ViewGroup.LayoutParams.MATCH_PARENT
+            val side = Ui.dp(this, if (fullscreen) 18f else 10f)
+            barParams.setMargins(side, 0, side, Ui.dp(this, 20f))
+            bottomControls.background = Ui.roundedBg(
+                Color.argb(150, 12, 12, 18), 18f, this,
+            )
+            bottomControls.setPadding(
+                Ui.dp(this, 8f), Ui.dp(this, 6f),
+                Ui.dp(this, 8f), Ui.dp(this, 8f),
+            )
+        }
+        bottomControls.layoutParams = barParams
+
+        // 読み込み表示は下部バーのすぐ上、診断行は最下部
         fun setBottom(view: View?, left: Int, right: Int, bottom: Int) {
             val params = view?.layoutParams as? FrameLayout.LayoutParams ?: return
             params.setMargins(left, 0, right, bottom)
             view.layoutParams = params
         }
-        val rowGap = Ui.dp(this, if (round) 44f else 52f)
-        // 1段目: 画質 / 戻る / ＋リスト
-        setBottom(qualityButton, margin, 0, base)
-        setBottom(backButton, 0, 0, base)
-        setBottom(addListButton, 0, margin, base)
-        // 2段目: 音声のみ / シャッフル / リピート
-        setBottom(audioToggleButton, margin, 0, base + rowGap)
-        setBottom(shuffleButton, 0, 0, base + rowGap)
-        setBottom(repeatButton, 0, margin, base + rowGap)
-        // 時間表示は1段目と2段目の間、読み込み表示はその上
-        setBottom(timeLabel, margin, margin, base + Ui.dp(this, if (round) 26f else 30f))
-        setBottom(bufferingLabel, margin, margin, base + Ui.dp(this, if (round) 66f else 58f))
-        setBottom(diagLineView, margin, margin, Ui.dp(this, 4f))
-        // メイン全画面の直線バーは2段目の上に置く (ボタンと被らない)
-        setBottom(
-            seekBar,
-            Ui.dp(this, 24f), Ui.dp(this, 24f),
-            base + Ui.dp(this, 100f),
-        )
-        // 丸画面ではメニューボタンを少し透かして、動画の被りを軽くする
-        val alpha = if (round) 0.9f else 1f
-        listOf(
-            qualityButton, backButton, addListButton,
-            audioToggleButton, shuffleButton, repeatButton,
-        ).forEach { it?.alpha = alpha }
+        val bufferingBottom = when {
+            round -> 112
+            fullscreen -> Ui.dp(this, 124f)
+            else -> Ui.dp(this, 176f)
+        }
+        setBottom(bufferingLabel, Ui.dp(this, 16f), Ui.dp(this, 16f), bufferingBottom)
+        setBottom(diagLineView, Ui.dp(this, 8f), Ui.dp(this, 8f), Ui.dp(this, 3f))
+
+        // 上部: タイトル/メタ/移行・全画面ボタン
+        val titleParams = titleLabel.layoutParams as FrameLayout.LayoutParams
+        val metaParams = metaLabel.layoutParams as FrameLayout.LayoutParams
+        val transferParams = transferButton?.layoutParams as? FrameLayout.LayoutParams
+        val fullscreenParams = fullscreenButton?.layoutParams as? FrameLayout.LayoutParams
+        when {
+            round -> {
+                // 丸画面の上部は現状維持 (ユーザー指示)
+                val margin = (466 * 0.13f).toInt()
+                titleLabel.maxLines = 2
+                titleParams.setMargins(margin, margin, margin, 0)
+                metaParams.setMargins(margin, margin + Ui.dp(this, 44f), margin, 0)
+                transferParams?.setMargins(margin, margin, 0, 0)
+            }
+            fullscreen -> {
+                // 左右のボタンと被らないよう、タイトルは中央の帯に収める
+                titleLabel.maxLines = 1
+                titleLabel.ellipsize = android.text.TextUtils.TruncateAt.END
+                titleParams.setMargins(
+                    Ui.dp(this, 150f), Ui.dp(this, 12f), Ui.dp(this, 195f), 0,
+                )
+                metaParams.setMargins(
+                    Ui.dp(this, 150f), Ui.dp(this, 40f), Ui.dp(this, 195f), 0,
+                )
+                transferParams?.setMargins(Ui.dp(this, 16f), Ui.dp(this, 12f), 0, 0)
+                fullscreenParams?.setMargins(0, Ui.dp(this, 12f), Ui.dp(this, 16f), 0)
+            }
+            else -> {
+                // 縦画面は上部ボタンの下にタイトルを置く
+                titleLabel.maxLines = 2
+                titleParams.setMargins(
+                    Ui.dp(this, 16f), Ui.dp(this, 64f), Ui.dp(this, 16f), 0,
+                )
+                metaParams.setMargins(
+                    Ui.dp(this, 16f), Ui.dp(this, 112f), Ui.dp(this, 16f), 0,
+                )
+                transferParams?.setMargins(Ui.dp(this, 12f), Ui.dp(this, 12f), 0, 0)
+                fullscreenParams?.setMargins(0, Ui.dp(this, 12f), Ui.dp(this, 12f), 0)
+            }
+        }
+        titleLabel.layoutParams = titleParams
+        metaLabel.layoutParams = metaParams
+        transferButton?.let {
+            it.layoutParams = transferParams
+            it.minHeight = 0
+            it.textSize = if (round) 12f else 13.5f
+            (it.layoutParams as? FrameLayout.LayoutParams)?.height =
+                Ui.dp(this, if (round) 36f else 42f)
+        }
+        fullscreenButton?.let {
+            it.layoutParams = fullscreenParams
+            it.minHeight = 0
+            it.textSize = 13.5f
+            (it.layoutParams as? FrameLayout.LayoutParams)?.height = Ui.dp(this, 42f)
+        }
     }
 
     private fun refreshShuffleRepeatButtons() {
-        shuffleButton?.text = "🔀 " + if (Store.shuffle(this)) "ON" else "OFF"
-        repeatButton?.text = "🔁 ${Store.repeatMode(this).label}"
+        // 丸画面は小さいチップ表示 (0.6.2)。状態 (ON/OFF・全曲/1曲) は保つ。
+        val round = isRoundDisplay()
+        shuffleButton?.text =
+            (if (round) "🔀" else "🔀 ") + if (Store.shuffle(this)) "ON" else "OFF"
+        repeatButton?.text =
+            (if (round) "🔁" else "🔁 ") + Store.repeatMode(this).label
+    }
+
+    private fun refreshQualityButton() {
+        if (!::qualityButton.isInitialized) return
+        qualityButton.text =
+            if (isRoundDisplay()) quality.label else "画質: ${quality.label}"
     }
 
     /** シャッフル切替 (0.6.1)。状態は保持し、履歴は捨てる。 */
@@ -1545,7 +1697,7 @@ class PlayerActivity : Activity() {
         quality = quality.nextVideo()
         lastVideoQuality = quality
         Store.setQuality(this, quality)
-        qualityButton.text = "画質: ${quality.label}"
+        refreshQualityButton()
         DiagLog.log("player", "画質切替 -> ${quality.label} pos=${lastKnownPositionMs}ms")
         Toast.makeText(this, "画質: ${quality.label}", Toast.LENGTH_SHORT).show()
         recoveryAttempts = 0
@@ -1553,7 +1705,12 @@ class PlayerActivity : Activity() {
     }
 
     private fun refreshAudioToggleButton() {
-        audioToggleButton?.text = if (audioOnlyMode) "🎬 動画に戻す" else "🎵 音声のみ"
+        audioToggleButton?.text = when {
+            isRoundDisplay() && audioOnlyMode -> "🎬 動画"
+            isRoundDisplay() -> "🎵 音声"
+            audioOnlyMode -> "🎬 動画に戻す"
+            else -> "🎵 音声のみ"
+        }
     }
 
     /** 動画⇔音声のみの一発切替 (0.5.2)。現在位置を保持する。 */
@@ -1567,7 +1724,7 @@ class PlayerActivity : Activity() {
             Quality.AUDIO
         }
         Store.setQuality(this, quality)
-        qualityButton.text = "画質: ${quality.label}"
+        refreshQualityButton()
         DiagLog.log(
             "player",
             "音声のみ一発切替 -> ${quality.label} pos=${pos}ms"
@@ -1597,9 +1754,7 @@ class PlayerActivity : Activity() {
             return
         }
         fullscreenMode = enabled
-        // 全画面では直線バー、アークは隠す (0.6)
-        seekBar?.visibility = if (enabled) View.VISIBLE else View.GONE
-        arcView.visibility = if (enabled) View.GONE else View.VISIBLE
+        // 配置はapplyOverlayLayoutで寄せ直す (0.6.2: シークバーは下部バー内)
         requestedOrientation = if (enabled) {
             android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
@@ -1611,6 +1766,8 @@ class PlayerActivity : Activity() {
             "全画面モード=${if (enabled) "ON (横向き没入)" else "OFF"} ($reason) ${DiagLog.displayInfo(this)}"
         )
         refreshFullscreenButton()
+        applyOverlayLayout()
+        container.post { applyOverlayLayout() }
         showOverlayTemporarily()
         // 回転後のサイズで映像面を合わせ直す
         detail?.let { d -> container.post { fitSurface(d.width, d.height) } }
@@ -1874,7 +2031,7 @@ class PlayerActivity : Activity() {
             applyAudioOnlyUi(d)
             container.post { fitSurface(d.width, d.height) }
         }
-        qualityButton.text = "画質: ${quality.label}"
+        refreshQualityButton()
         refreshAudioToggleButton()
         refreshTransferButton()
         if (surfaceReady && !audioOnlyMode) {
@@ -2031,7 +2188,7 @@ class PlayerActivity : Activity() {
         refreshAudioToggleButton()
         refreshTransferButton()
         refreshShuffleRepeatButtons()
-        container.post { applyBottomMargins() }
+        container.post { applyOverlayLayout() }
         DiagLog.log("player", "onResume ${DiagLog.displayInfo(this)}")
         if (backgroundPlaying) {
             // 音声継続から復帰: 映像面を付け直してそのまま再生を続ける
