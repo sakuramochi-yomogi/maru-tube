@@ -84,6 +84,15 @@ PY
 # (0.4.1のCI run 52763044842 はこのダイアログで検索欄が見つからず失敗した)
 dismiss_anr() {
   if grep -q "isn't responding" "$1" 2>/dev/null; then
+    # WaitだとランチャーがANRのまま再表示されることがある (0.6.3 run
+    # 52861140107)。Close appでランチャー側を終了させる方が確実。
+    CLOSE_POS=$(center_of "$1" "Close app")
+    if [ -n "$CLOSE_POS" ]; then
+      echo "dismissing ANR dialog (Close app) at $CLOSE_POS"
+      adb shell input tap $CLOSE_POS
+      sleep 5
+      return 0
+    fi
     WAIT_POS=$(center_of "$1" "Wait")
     if [ -n "$WAIT_POS" ]; then
       echo "dismissing ANR dialog (Wait) at $WAIT_POS"
@@ -99,6 +108,9 @@ adb wait-for-device
 adb shell settings put global window_animation_scale 0 || true
 # 全画面 (immersive) 初回確認ダイアログ "Viewing full screen / Got it" を抑止
 adb shell settings put secure immersive_mode_confirmations confirmed || true
+# Pixel Launcher等のANRダイアログ自体を出さない (0.6.3 run 52861140107で
+# ダイアログが居座ってメイン画面判定に失敗したため)
+adb shell settings put global hide_error_dialogs 1 || true
 adb install -r "$APK" || { echo "::error::APK install failed"; exit 1; }
 adb logcat -c || true
 adb shell am start -n "$PKG/.MainActivity"
