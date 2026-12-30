@@ -48,7 +48,15 @@
   dex (ExoPlayer/MergingMediaSource/HlsMediaSource/DashMediaSource) 含有確認済み。
 - APKサイズ: 0.3の2,895,455 bytesから0.4は5,615,721 bytes
   (+2,720,266 bytes、Media3+Guava等の追加による)。
-- エミュレータCIと実機での再生確認は結果を追記する。
+- エミュレータ run 52759621753 **成功** (commit 0be76f4、private確認済み):
+  APK内依存リソースとMedia3 dex/リソース含有確認、メイン画面の
+  「診断をコピー」あり、丸画面ボタンでフォールバック通常起動し丸画面ホーム表示、
+  検索20件、1件目タップでプレイヤー到達、FATALなし。
+  ただし再生自体はデータセンターIPのbot判定
+  (`SignInConfirmNotBotException`) で動画情報取得段階で止まり、
+  ストリーム在庫ログとExoPlayer再生には到達しなかった。
+  エラー表示と診断行の確認まで。分離型合体再生・在庫内容・
+  止まらなくなるかは実機確認が必要。
 
 ## 0.3 (2026-12-30) 診断強化+丸画面起動修正+再生停止対策
 
