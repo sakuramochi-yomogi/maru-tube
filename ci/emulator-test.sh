@@ -107,7 +107,7 @@ shot "01-launch.png"
 dump_ui "01-launch.xml"
 # Pixel Launcher等のANRダイアログでアプリが前面に来ないことがあるため、
 # 診断ボタンが見えるまでANRを閉じて再起動を最大3回試す (0.5.1 CIで発生)
-for i in 1 2 3; do
+for i in 1 2 3 4 5; do
   if grep -q "診断をコピー" artifacts/01-launch.xml; then break; fi
   echo "main screen not visible yet (attempt $i), dismissing ANR and relaunching"
   dismiss_anr artifacts/01-launch.xml || true
@@ -257,14 +257,19 @@ fi
 # 検索欄 (最初のEditText) をタップして "test" を入力
 # ANRダイアログ等で見つからない場合は閉じて数回リトライする
 POS=""
-for i in 1 2 3; do
+for i in 1 2 3 4 5; do
   POS=$(center_of artifacts/01c-main.xml "android.widget.EditText")
   if [ -n "$POS" ]; then break; fi
   echo "search input not found (try $i), checking for ANR dialog"
-  dismiss_anr artifacts/01c-main.xml || sleep 5
+  # Pixel Launcher ANRが前面に居座ることがある (0.6.2 run 52850568617)。
+  # Waitで閉じてからアプリを再起動し、診断ボタンが見えるまで繰り返す。
+  dismiss_anr artifacts/01c-main.xml || true
   adb shell am start -n "$PKG/.MainActivity"
-  sleep 4
+  sleep 5
   dump_ui "01c-main.xml"
+  if grep -q "診断をコピー" artifacts/01c-main.xml; then
+    DIAG_OK=1
+  fi
 done
 POS=$(center_of artifacts/01c-main.xml "android.widget.EditText")
 if [ -z "$POS" ]; then
