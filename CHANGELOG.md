@@ -29,7 +29,11 @@
 ### 検証
 - ローカルビルド成功、`apksigner verify` OK、`aapt2 dump badging`
   (versionCode 2 / versionName 0.2)、APK内リソース含有確認済み。
-- エミュレータテスト結果: (push後に追記)
+- エミュレータテスト: GitHub Actions run 52748023253 (commit fa4a7ab) 成功。
+  API 34エミュレータで起動→「test」検索→**20件の検索結果表示とサムネイル取得を確認**
+  (スクリーンショット・UI階層・logcatをartifact保存、1,407,095 bytes)。
+  `publicsuffixes` エラーなし、FATAL EXCEPTIONなし。bot判定にも引っかからなかった。
+  再生・丸画面・音声検索はエミュレータ未確認 (実機待ち)。
 
 ## 0.1 (2026-12-30) 試作
 
