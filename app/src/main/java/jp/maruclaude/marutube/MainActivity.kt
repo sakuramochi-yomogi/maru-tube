@@ -25,6 +25,8 @@ class MainActivity : Activity() {
     private lateinit var searchInput: EditText
     private lateinit var urlInput: EditText
     private lateinit var status: TextView
+    private lateinit var copyErrorButton: android.widget.Button
+    private var lastErrorReport: String? = null
     private lateinit var progress: ProgressBar
     private lateinit var listView: ListView
     private var items: List<VideoItem> = emptyList()
@@ -51,7 +53,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(Ui.label(this, "まるチューブ", 24f, bold = true))
-        root.addView(Ui.label(this, Ui.diagnostics(this), 11f, Ui.MUTED).apply {
+        root.addView(Ui.selectable(Ui.label(this, Ui.diagnostics(this), 11f, Ui.MUTED)).apply {
             setPadding(0, Ui.dp(this@MainActivity, 2f), 0, Ui.dp(this@MainActivity, 12f))
         })
 
@@ -99,7 +101,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val url = extractYoutubeUrl(urlInput.text.toString())
                 if (url == null) {
-                    setStatus("YouTubeのURLとして読み取れませんでした")
+                    setError("URL再生", "YouTubeのURLとして読み取れませんでした")
                 } else {
                     openPlayer(url, null, null)
                 }
@@ -132,10 +134,20 @@ class MainActivity : Activity() {
         }
         root.addView(progress)
 
-        status = Ui.label(this, "", 13f, Ui.MUTED).apply {
+        status = Ui.selectable(Ui.label(this, "", 13f, Ui.MUTED)).apply {
             setPadding(0, Ui.dp(this@MainActivity, 10f), 0, Ui.dp(this@MainActivity, 6f))
         }
         root.addView(status)
+        copyErrorButton = Ui.button(this, "エラーをコピー").apply {
+            visibility = View.GONE
+            setOnClickListener {
+                lastErrorReport?.let { Ui.copyToClipboard(this@MainActivity, "まるチューブ エラー", it) }
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        root.addView(copyErrorButton)
 
         listView = ListView(this).apply {
             divider = null
@@ -170,7 +182,7 @@ class MainActivity : Activity() {
         YouTubeRepository.search(query) { results, error ->
             progress.visibility = View.GONE
             if (error != null) {
-                setStatus("検索に失敗: $error")
+                setError("検索: $query", "検索に失敗: ${error.summary}", error.detail)
             } else {
                 items = results
                 listView.adapter = ResultAdapter()
@@ -192,7 +204,11 @@ class MainActivity : Activity() {
             setStatus("丸画面 (displayId=2) で開きました。閉じて確認してください")
         } catch (e: Exception) {
             // displayId=2 で開けない環境では通常起動にフォールバック
-            setStatus("丸画面で開けなかったため通常起動します: ${e.javaClass.simpleName} ${e.message}")
+            setError(
+                "丸画面で開く",
+                "丸画面で開けなかったため通常起動します: ${e.javaClass.simpleName} ${e.message}",
+                "${e.javaClass.name}: ${e.message}",
+            )
             startActivity(intent)
         }
     }
@@ -220,6 +236,14 @@ class MainActivity : Activity() {
 
     private fun setStatus(text: String) {
         status.text = text
+        lastErrorReport = null
+        copyErrorButton.visibility = View.GONE
+    }
+
+    private fun setError(operation: String, summary: String, detail: String? = null) {
+        status.text = summary
+        lastErrorReport = Ui.errorReport(this, operation, summary, detail)
+        copyErrorButton.visibility = View.VISIBLE
     }
 
     private inner class ResultAdapter : BaseAdapter() {

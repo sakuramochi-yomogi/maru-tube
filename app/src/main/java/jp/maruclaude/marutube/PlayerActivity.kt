@@ -52,6 +52,7 @@ class PlayerActivity : Activity() {
     private lateinit var loadingView: LinearLayout
     private lateinit var errorView: LinearLayout
     private lateinit var errorLabel: TextView
+    private var lastErrorReport: String? = null
 
     private var player: MediaPlayer? = null
     private var detail: VideoDetail? = null
@@ -208,11 +209,21 @@ class PlayerActivity : Activity() {
             addView(Ui.label(this@PlayerActivity, "再生できませんでした", 17f, bold = true).apply {
                 gravity = Gravity.CENTER
             })
-            errorLabel = Ui.label(this@PlayerActivity, "", 13f, Ui.MUTED).apply {
+            errorLabel = Ui.selectable(Ui.label(this@PlayerActivity, "", 13f, Ui.MUTED)).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, Ui.dp(this@PlayerActivity, 8f), 0, Ui.dp(this@PlayerActivity, 14f))
             }
             addView(errorLabel)
+            addView(Ui.button(this@PlayerActivity, "エラーをコピー").apply {
+                setOnClickListener {
+                    lastErrorReport?.let {
+                        Ui.copyToClipboard(this@PlayerActivity, "まるチューブ エラー", it)
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = Ui.dp(this@PlayerActivity, 8f) }
+            })
             addView(Ui.button(this@PlayerActivity, "もう一度", accent = true).apply {
                 setOnClickListener { loadDetail() }
             })
@@ -296,13 +307,13 @@ class PlayerActivity : Activity() {
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
         if (videoUrl.isBlank()) {
-            showError("動画URLがありません")
+            showError("動画URLがありません", "再生開始")
             return
         }
         YouTubeRepository.video(videoUrl) { result, error ->
             if (isFinishing || isDestroyed) return@video
             if (error != null || result == null) {
-                showError(error ?: "動画情報の取得に失敗しました")
+                showError(error?.summary ?: "動画情報の取得に失敗しました", "動画情報取得: $videoUrl", error?.detail)
                 return@video
             }
             detail = result
@@ -346,12 +357,19 @@ class PlayerActivity : Activity() {
                 updateProgress()
             }
             mp.setOnErrorListener { _, what, extra ->
-                showError("プレイヤーエラー (what=$what, extra=$extra)。一体型ストリームを再生できませんでした")
+                showError(
+                    "プレイヤーエラー (what=$what, extra=$extra)。一体型ストリームを再生できませんでした",
+                    "再生: $videoUrl",
+                )
                 true
             }
             mp.prepareAsync()
         } catch (e: Exception) {
-            showError("再生開始に失敗: ${e.javaClass.simpleName} ${e.message}")
+            showError(
+                "再生開始に失敗: ${e.javaClass.simpleName} ${e.message}",
+                "再生開始: $videoUrl",
+                "${e.javaClass.name}: ${e.message}",
+            )
         }
     }
 
@@ -412,9 +430,10 @@ class PlayerActivity : Activity() {
         timeLabel.text = "$current / $total"
     }
 
-    private fun showError(text: String) {
+    private fun showError(text: String, operation: String = "再生", detail: String? = null) {
         loadingView.visibility = View.GONE
         errorLabel.text = text
+        lastErrorReport = Ui.errorReport(this, operation, text, detail)
         errorView.visibility = View.VISIBLE
     }
 

@@ -1,6 +1,8 @@
 package jp.maruclaude.marutube
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -12,6 +14,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 
 object Ui {
     val BG: Int = Color.rgb(8, 8, 12)
@@ -72,6 +75,28 @@ object Ui {
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
     }
+
+    /** 長押しで選択・コピーできるラベルにする。 */
+    fun selectable(view: TextView): TextView = view.apply { setTextIsSelectable(true) }
+
+    fun copyToClipboard(context: Context, label: String, text: String) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, "コピーしました", Toast.LENGTH_SHORT).show()
+    }
+
+    /** コピー用エラー報告: 版・画面情報・発生操作・例外チェーンを含む。 */
+    fun errorReport(activity: Activity, operation: String, summary: String, detail: String? = null): String =
+        buildString {
+            appendLine("まるチューブ エラー報告")
+            appendLine(diagnostics(activity))
+            appendLine("操作: $operation")
+            appendLine("エラー: $summary")
+            if (!detail.isNullOrBlank() && detail != summary) {
+                appendLine("詳細:")
+                append(detail)
+            }
+        }
 
     /** 診断表示 (短く): アプリ版 / Extractor版 / displayId / 画面サイズ */
     fun diagnostics(activity: Activity): String {

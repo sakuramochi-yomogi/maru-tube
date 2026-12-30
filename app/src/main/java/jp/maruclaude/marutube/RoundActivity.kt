@@ -94,7 +94,7 @@ class RoundActivity : Activity() {
             gravity = Gravity.CENTER
         })
         if (message != null) {
-            column.addView(Ui.label(this, message, 13f, Ui.MUTED).apply {
+            column.addView(Ui.selectable(Ui.label(this, message, 13f, Ui.MUTED)).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, Ui.dp(this@RoundActivity, 6f), 0, 0)
             })
@@ -112,7 +112,7 @@ class RoundActivity : Activity() {
             setOnClickListener { startVoiceSearch() }
         }
         column.addView(mic)
-        column.addView(Ui.label(this, Ui.diagnostics(this), 10f, Ui.MUTED).apply {
+        column.addView(Ui.selectable(Ui.label(this, Ui.diagnostics(this), 10f, Ui.MUTED)).apply {
             gravity = Gravity.CENTER
             setPadding(0, Ui.dp(this@RoundActivity, 14f), 0, 0)
         })
@@ -134,15 +134,27 @@ class RoundActivity : Activity() {
         container.addView(column)
     }
 
-    private fun showError(text: String, retry: () -> Unit) {
+    private fun showError(
+        text: String,
+        operation: String = "丸画面",
+        detail: String? = null,
+        retry: () -> Unit,
+    ) {
         container.removeAllViews()
         val column = safeColumn()
         column.addView(Ui.label(this, "うまくいきませんでした", 17f, bold = true).apply {
             gravity = Gravity.CENTER
         })
-        column.addView(Ui.label(this, text, 13f, Ui.MUTED).apply {
+        column.addView(Ui.selectable(Ui.label(this, text, 13f, Ui.MUTED)).apply {
             gravity = Gravity.CENTER
-            setPadding(0, Ui.dp(this@RoundActivity, 8f), 0, Ui.dp(this@RoundActivity, 14f))
+            setPadding(0, Ui.dp(this@RoundActivity, 8f), 0, Ui.dp(this@RoundActivity, 10f))
+        })
+        val report = Ui.errorReport(this, operation, text, detail)
+        column.addView(Ui.button(this, "エラーをコピー").apply {
+            setOnClickListener { Ui.copyToClipboard(this@RoundActivity, "まるチューブ エラー", report) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = Ui.dp(this@RoundActivity, 8f) }
         })
         column.addView(Ui.button(this, "もう一度", accent = true).apply {
             setOnClickListener { retry() }
@@ -165,7 +177,7 @@ class RoundActivity : Activity() {
         YouTubeRepository.search(query) { items, error ->
             if (isFinishing || isDestroyed) return@search
             if (error != null) {
-                showError(error) { doSearch(query) }
+                showError(error.summary, "音声/丸画面検索: $query", error.detail) { doSearch(query) }
             } else {
                 showCarousel(items)
             }
@@ -215,7 +227,7 @@ class RoundActivity : Activity() {
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            showError("この端末では音声認識が使えません") { showHome() }
+            showError("この端末では音声認識が使えません", "音声検索") { showHome() }
             return
         }
         speechRecognizer?.destroy()
@@ -236,14 +248,14 @@ class RoundActivity : Activity() {
                         "音声認識の通信に失敗しました"
                     else -> "音声認識エラー (コード $error)"
                 }
-                showError(text) { startVoiceSearch() }
+                showError(text, "音声検索") { startVoiceSearch() }
             }
 
             override fun onResults(results: Bundle?) {
                 val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val query = texts?.firstOrNull()?.trim()
                 if (query.isNullOrEmpty()) {
-                    showError("聞き取れませんでした") { startVoiceSearch() }
+                    showError("聞き取れませんでした", "音声検索") { startVoiceSearch() }
                 } else {
                     doSearch(query)
                 }
@@ -273,7 +285,7 @@ class RoundActivity : Activity() {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
                 startVoiceSearch()
             } else {
-                showError("マイクの許可がないと音声検索できません") { startVoiceSearch() }
+                showError("マイクの許可がないと音声検索できません", "音声検索(マイク許可)") { startVoiceSearch() }
             }
         }
     }

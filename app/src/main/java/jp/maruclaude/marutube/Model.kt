@@ -2,9 +2,12 @@ package jp.maruclaude.marutube
 
 /** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
 object Versions {
-    const val APP = "0.1"
+    const val APP = "0.2"
     const val EXTRACTOR = "v0.27.2"
 }
+
+/** エラー表示用: summaryは画面表示、detailはコピー用の例外チェーン全文。 */
+data class AppError(val summary: String, val detail: String)
 
 /** UIに渡す自前データ型。NewPipeExtractorの型はここより外に出さない。 */
 data class VideoItem(

@@ -5,10 +5,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 画面と再生は自前実装。Googleアカウント・APIキー不要。
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.1 (試作)
+- 現在の版: 0.2 (バグ修正版)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
-## 0.1 でできること
+## できること (0.1〜)
 
 - メイン画面: キーワード検索、検索結果リスト、URL貼り付け再生、
   共有・リンク受付 (`youtube.com/watch`, `youtu.be`, `/shorts/`, ACTION_SEND)、
@@ -18,9 +18,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 - プレイヤー: 一体型 (プログレッシブ) ストリーム再生 (MP4優先・360p目安)、
   フィット表示、中央タップで再生/一時停止、左右ダブルタップで10秒送り/戻し、
   円の縁の進捗アーク表示+アークドラッグでシーク。音量キーは通常通り。
-- エラー時は理由を短く表示+再試行。診断表示 (アプリ版/Extractor版/displayId/画面サイズ)。
+- エラー時は理由を表示+再試行。エラー文は選択可能で「エラーをコピー」ボタン付き
+  (版・displayId・画面サイズ・操作・例外チェーン込み)。診断表示も選択可能。
 
-## 0.1 の制限 (正直なところ)
+## 制限 (正直なところ)
 
 - 再生エンジンは Android標準 `MediaPlayer` + `SurfaceView`。
   720p分離型 (映像と音声が別URL) に対応する 0.3 で Media3 ExoPlayer へ移行予定。
@@ -29,7 +30,7 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 - YouTube側の変更で検索・再生が突然壊れることがある。その場合は通常
   NewPipeExtractor の版を上げて再ビルドすれば直る (版は `Model.kt` の `Versions` と
   `deps/` の jar、`fetch-deps.sh` の3か所を揃えて更新)。
-- 履歴・お気に入り・登録チャンネル・バックグラウンド再生は未実装 (0.2〜0.4予定)。
+- 履歴・お気に入り・登録チャンネル・バックグラウンド再生は未実装 (0.3〜0.4予定)。
 
 ## ビルド
 
@@ -47,7 +48,7 @@ JAVA_HOME=~/workspace/tools/jdk \
 ANDROID_HOME=~/workspace/tools/android-sdk \
 KOTLINC_HOME=~/workspace/tools/kotlinc-2.5.0/kotlinc \
 ./build-manual.sh
-# -> app/build/outputs/apk/maru-tube-0.1.apk と ../maru-tube-0.1.apk
+# -> app/build/outputs/apk/maru-tube-0.2.apk と ../maru-tube-0.2.apk
 ```
 
 署名鍵 `maru-tube.keystore` はこのアプリ専用で、全バージョン共通。
@@ -88,6 +89,15 @@ b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0  okhttp.jar
 ff38ad60aa32a23942f60242a433a2583a5407841745510754a43e0e61dd95cf  rhino-engine.jar
 98a06d42bdd69da15bf9c2a7812b4cfe648ca9e64fe8baaeb502a32b0ed2c8ac  rhino.jar
 ```
+
+## 動作テスト (GitHub Actions)
+
+pushのたびに `.github/workflows/emulator-test.yml` がAPI 34エミュレータへ
+`releases/` の最新APKをインストールし、起動→検索("test")まで自動操作する。
+スクリーンショット・UI階層・logcatはartifactに保存される。
+`publicsuffixes` エラー (0.1のバグ) やクラッシュがあれば失敗。
+エミュレータはデータセンターIPのため、YouTubeのbot判定で検索だけ失敗する
+場合がある (その場合は内容を表示し、テスト自体は失敗にしない)。
 
 ## ライセンス
 

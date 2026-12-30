@@ -63,7 +63,7 @@ object YouTubeRepository {
     }
 
     /** 結果はメインスレッドで返す。error が非nullなら失敗 (短い日本語+例外種別)。 */
-    fun search(query: String, callback: (items: List<VideoItem>, error: String?) -> Unit) {
+    fun search(query: String, callback: (items: List<VideoItem>, error: AppError?) -> Unit) {
         executor.execute {
             val result = runCatching { searchBlocking(query) }
             mainHandler.post {
@@ -75,7 +75,7 @@ object YouTubeRepository {
         }
     }
 
-    fun video(url: String, callback: (detail: VideoDetail?, error: String?) -> Unit) {
+    fun video(url: String, callback: (detail: VideoDetail?, error: AppError?) -> Unit) {
         executor.execute {
             val result = runCatching { videoBlocking(url) }
             mainHandler.post {
@@ -180,7 +180,7 @@ object YouTubeRepository {
             ?: valid.maxByOrNull { it.second })?.first
     }
 
-    fun describeError(t: Throwable): String {
+    fun describeError(t: Throwable): AppError {
         val kind = t.javaClass.simpleName
         val msg = when (t) {
             is ReCaptchaException, is SignInConfirmNotBotException ->
@@ -195,7 +195,18 @@ object YouTubeRepository {
             is ExtractionException -> t.message ?: "動画情報の取得に失敗しました"
             else -> t.message ?: "不明なエラーです"
         }
-        return "$msg [$kind]"
+        val detail = buildString {
+            var current: Throwable? = t
+            var depth = 0
+            while (current != null && depth < 10) {
+                if (depth > 0) append("\ncaused by: ")
+                append(current.javaClass.name)
+                current.message?.let { append(": ").append(it) }
+                current = current.cause
+                depth++
+            }
+        }
+        return AppError("$msg [$kind]", detail)
     }
 
     /** Extractorは通信を持たないので、OkHttpでHTTP役を実装して渡す (NewPipe本体と同じ方式)。 */

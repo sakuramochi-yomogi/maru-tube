@@ -1,5 +1,36 @@
 # まるチューブ バージョン履歴
 
+## 0.2 (2026-12-30) バグ修正版
+
+### 実機0.1の結果 (2026-12-30)
+- メイン画面の表示・検索入力はOK。ただし検索で
+  「Unable to load publicsuffixes.gz resource from the classpath. [IllegalStateException]」。
+- 原因: 手動ビルドが依存JAR内の非クラスリソースをAPKに入れていなかった。
+  OkHttpの `publicsuffixes.gz` が無く、通信前のドメイン判定で落ちていた。
+  Rhinoの `Messages*.properties`、protobufの `.proto`、`kotlin_builtins`、
+  `META-INF/services/*` 等も同様に欠けていた。
+
+### 修正
+- `build-manual.sh`: 依存JAR内の非クラスリソースをAPKへ同梱
+  (MANIFEST・署名ファイル・mavenメタデータは除外)。同梱36件、
+  `publicsuffixes.gz` 含有をビルド時assertと `unzip -l` で確認。
+- エラー表示のコピペ対応 (全画面: メイン/丸/プレイヤー):
+  エラーテキストを選択可能にし、「エラーをコピー」ボタンを追加。
+  コピー内容はアプリ版・Extractor版・displayId・画面サイズ・発生操作・
+  例外の種類とメッセージ (causeチェーン含む)。診断表示も選択可能にした。
+- GitHub Actionsエミュレータテストを追加
+  (`.github/workflows/emulator-test.yml` + `ci/emulator-test.sh`)。
+  push時にAPI 34エミュレータへ最新APKを入れて起動→検索まで自動操作し、
+  スクリーンショット・UI階層・logcatをartifact保存。
+  `publicsuffixes` エラーやクラッシュがあれば失敗判定。
+- versionName 0.2 / versionCode 2。同じapplicationId・同じ署名鍵
+  (証明書SHA-256が0.1と同一なのを確認、上書きインストール可能)。
+
+### 検証
+- ローカルビルド成功、`apksigner verify` OK、`aapt2 dump badging`
+  (versionCode 2 / versionName 0.2)、APK内リソース含有確認済み。
+- エミュレータテスト結果: (push後に追記)
+
 ## 0.1 (2026-12-30) 試作
 
 設計書 (`../DESIGN.md`) §5 の 0.1 範囲。検索→再生の最短経路。

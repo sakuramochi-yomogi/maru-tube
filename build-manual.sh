@@ -20,7 +20,7 @@ else
 fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 WORK="app/build/manual"
-OUT="app/build/outputs/apk/maru-tube-0.1.apk"
+OUT="app/build/outputs/apk/maru-tube-0.2.apk"
 PKG="jp.maruclaude.marutube"
 DEPS="deps"
 
@@ -59,7 +59,7 @@ sed "s|<manifest |<manifest package=\"$PKG\" |" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   --min-sdk-version 33 --target-sdk-version 35 \
-  --version-code 1 --version-name 0.1 \
+  --version-code 2 --version-name 0.2 \
   "$WORK/res.zip"
 
 CP="$ANDROID_JAR:$WORK/classes"
@@ -83,14 +83,47 @@ echo "[5/6] d8"
   "${JARS[@]}"
 
 cp "$WORK/base.apk" "$WORK/unsigned.apk"
-python3 - "$WORK/unsigned.apk" "$WORK" <<'PY'
+# 依存JAR内の非クラスリソースもAPKへ同梱する (0.2修正)。
+# 0.1ではこれが無く、OkHttpのpublicsuffixes.gzが読めず検索が落ちた。
+# 除外: MANIFEST・署名ファイル・mavenメタデータ。それ以外 (publicsuffixes.gz,
+# *.properties, *.proto, *.kotlin_builtins, META-INF/services/*,
+# *.kotlin_module 等) は入れる。同名は先勝ち。
+python3 - "$WORK/unsigned.apk" "$WORK" "${JARS[@]}" <<'PY'
 import os, sys, zipfile
-apk, work = sys.argv[1], sys.argv[2]
+apk, work, jars = sys.argv[1], sys.argv[2], sys.argv[3:]
+def excluded(name):
+    if name.endswith("/") or name.endswith(".class"):
+        return True
+    if name == "META-INF/MANIFEST.MF":
+        return True
+    if name.startswith("META-INF/maven/"):
+        return True
+    upper = name.upper()
+    if upper.startswith("META-INF/") and upper.rsplit(".", 1)[-1] in ("SF", "RSA", "DSA", "EC"):
+        return True
+    return False
+added = {}
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
+    existing = set(z.namelist())
     dex_dir = os.path.join(work, "dex")
     for name in sorted(os.listdir(dex_dir)):
         if name.endswith(".dex"):
             z.write(os.path.join(dex_dir, name), name)
+            existing.add(name)
+    for jar in jars:
+        with zipfile.ZipFile(jar) as jz:
+            for info in jz.infolist():
+                name = info.filename
+                if excluded(name) or name in existing:
+                    continue
+                z.writestr(name, jz.read(name))
+                existing.add(name)
+                added[name] = jar
+for name in sorted(added):
+    print(f"resource: {name} (from {added[name]})")
+assert "okhttp3/internal/publicsuffix/publicsuffixes.gz" in added, \
+    "publicsuffixes.gz がAPKに入っていない"
+print(f"resources added: {len(added)}")
 PY
 "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
@@ -108,5 +141,5 @@ fi
   --ks-pass pass:android --key-pass pass:android \
   --out "$OUT" "$WORK/aligned.apk"
 
-cp "$OUT" "../maru-tube-0.1.apk"
-echo "done: $OUT (と ../maru-tube-0.1.apk)"
+cp "$OUT" "../maru-tube-0.2.apk"
+echo "done: $OUT (と ../maru-tube-0.2.apk)"
