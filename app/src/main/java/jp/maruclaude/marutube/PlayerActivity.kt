@@ -53,7 +53,7 @@ import kotlin.math.hypot
  * プレイヤー: Media3 ExoPlayer + SurfaceView (0.4でMediaPlayerから移行)。
  * 一体型/分離型(映像+音声合体)/DASH/HLSを再生。フィット表示
  * (横幅いっぱい、上下はぼかし背景+タイトル)、縁の進捗アークで表示/シーク。
- * 診断ログ・buffering表示・停滞検知と自動復旧 (最大2回) は0.3から継続。
+ * 診断ログ・buffering表示・停滞検知と自動復旧は0.3から継続。0.6.3で403復旧はしご化。
  */
 class PlayerActivity : Activity() {
 
@@ -86,11 +86,25 @@ class PlayerActivity : Activity() {
             var relatedLoaded: Boolean = false,
             var backStack: List<VideoItem> = emptyList(),
             var recoveryAttempts: Int = 0,
+            var recoverySteps: List<RecoveryStep> = emptyList(),
+            var recoveryStepIndex: Int = 0,
+            var recoveryResumeMs: Long = 0L,
             var prepared: Boolean = false,
             var userPaused: Boolean = false,
             var completed: Boolean = false,
             var lastKnownPositionMs: Long = 0L,
             var transferring: Boolean = false,
+        )
+
+        /**
+         * 403復旧はしごの1段 (0.6.3)。waitMs待ってから、指定画質
+         * (またはHLS強制) で動画情報を取り直して同じ位置から再開する。
+         */
+        data class RecoveryStep(
+            val quality: Quality,
+            val forceHls: Boolean,
+            val waitMs: Long,
+            val label: String,
         )
 
         private var session: Session? = null
@@ -161,8 +175,15 @@ class PlayerActivity : Activity() {
     private var playbackState = Player.STATE_IDLE
     private var userPaused = false
     private var completed = false
-    /** 自動復旧の回数 (手動の再試行でリセット)。最大2回。 */
+    /** 自動復旧の試行回数 (手動の再試行・動画切替・復旧成功でリセット)。 */
     private var recoveryAttempts = 0
+    /** 403復旧はしご (0.6.3): 段階的な代替試行の列と現在位置。 */
+    private var recoverySteps: List<RecoveryStep> = emptyList()
+    private var recoveryStepIndex = 0
+    /** 復旧開始時の再生位置。ここから10秒進んだら復旧成功とみなす。 */
+    private var recoveryResumeMs = 0L
+    /** 予約中の復旧実行を無効化するための世代番号。 */
+    private var recoveryToken = 0
     private var lastKnownPositionMs = 0L
     private var lastProgressAtMs = 0L
     private var lastBufferedProgressAtMs = 0L
@@ -610,8 +631,12 @@ class PlayerActivity : Activity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = Ui.dp(this@PlayerActivity, 8f) }
             })
-            addView(Ui.button(this@PlayerActivity, "もう一度", accent = true).apply {
-                setOnClickListener { loadDetail(manual = true) }
+            addView(Ui.button(this@PlayerActivity, "もう一度試す", accent = true).apply {
+                setOnClickListener {
+                    DiagLog.log("player", "エラー画面から手動再試行 resume=${lastKnownPositionMs}ms")
+                    resetRecovery("手動再試行")
+                    loadDetail(manual = true, resumeMs = lastKnownPositionMs, forceRefresh = true)
+                }
             })
             addView(Ui.button(this@PlayerActivity, "戻る").apply {
                 setOnClickListener { finish() }
@@ -784,18 +809,21 @@ class PlayerActivity : Activity() {
         resumeMs: Long = 0L,
         forceRefresh: Boolean = false,
         fromTap: Boolean = false,
+        overrideQuality: Quality? = null,
+        forceHls: Boolean = false,
+        recoveryLabel: String? = null,
     ) {
-        if (manual) recoveryAttempts = 0
+        if (manual) resetRecovery("手動操作")
         loadStartedAtMs = SystemClock.elapsedRealtime()
         // 開始時間の起点: 初回だけタップ時刻、画質切替・再試行・次動画は操作時刻から測る
         timingBaseMs = if (fromTap && tapAtMs > 0) tapAtMs else loadStartedAtMs
         timingLogged = false
         val generation = ++loadGeneration
         val requestUrl = videoUrl
-        val requestQuality = quality
-        loadingLabel.text = if (recoveryAttempts > 0) {
-            "再接続中… (${recoveryAttempts}/2)"
-        } else "読み込み中…"
+        // 復旧はしごでは設定画質を変えず、この取得だけ代替画質/HLSを使う (0.6.3)
+        val requestQuality = overrideQuality ?: quality
+        loadingLabel.text = recoveryLabel
+            ?: if (recoveryAttempts > 0) "再接続中… (${recoveryAttempts}回目)" else "読み込み中…"
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
         if (videoUrl.isBlank()) {
@@ -805,7 +833,8 @@ class PlayerActivity : Activity() {
         DiagLog.log("player", "動画情報取得開始 manual=$manual resume=${resumeMs}ms 世代=$generation")
         // 手動再試行・画質切替・403復旧ではキャッシュを使わず取り直す
         YouTubeRepository.video(
-            requestUrl, requestQuality, forceRefresh = forceRefresh || manual
+            requestUrl, requestQuality,
+            forceRefresh = forceRefresh || manual, forceHls = forceHls,
         ) { result, error ->
             if (isFinishing || isDestroyed) return@video
             if (generation != loadGeneration) {
@@ -817,7 +846,17 @@ class PlayerActivity : Activity() {
                 return@video
             }
             if (error != null || result == null) {
-                showError(error?.summary ?: "動画情報の取得に失敗しました", "動画情報取得: $videoUrl", error?.detail)
+                val summary = error?.summary ?: "動画情報の取得に失敗しました"
+                // 復旧はしごの途中なら、エラー表示せず次の段へ進む (0.6.3)
+                if (recoverySteps.isNotEmpty() && recoveryStepIndex < recoverySteps.size) {
+                    DiagLog.log("player", "復旧中の情報取得失敗 -> 次の段へ: $summary")
+                    recoverOrError(
+                        summary, "動画情報取得: $videoUrl", error?.detail,
+                        forceRefetch = true, resumeOverrideMs = resumeMs,
+                    )
+                } else {
+                    showError(summary, "動画情報取得: $videoUrl", error?.detail)
+                }
                 return@video
             }
             infoDoneAtMs = SystemClock.elapsedRealtime()
@@ -918,6 +957,9 @@ class PlayerActivity : Activity() {
                 relatedLoaded = relatedLoaded,
                 backStack = backStack.toList(),
                 recoveryAttempts = recoveryAttempts,
+                recoverySteps = recoverySteps,
+                recoveryStepIndex = recoveryStepIndex,
+                recoveryResumeMs = recoveryResumeMs,
                 prepared = false,
                 userPaused = false,
                 completed = false,
@@ -1177,44 +1219,132 @@ class PlayerActivity : Activity() {
             " source=${YouTubeRepository.safeQueryParam(url, "source") ?: "不明"}"
     }
 
+    /** 復旧状態を初期化する (手動操作・動画切替・復旧成功時)。予約中の復旧も無効化。 */
+    private fun resetRecovery(reason: String) {
+        if (recoveryAttempts > 0 || recoverySteps.isNotEmpty()) {
+            DiagLog.log("player", "復旧状態リセット ($reason) 試行=${recoveryAttempts}回")
+        }
+        recoveryAttempts = 0
+        recoverySteps = emptyList()
+        recoveryStepIndex = 0
+        recoveryResumeMs = 0L
+        recoveryToken++
+    }
+
     /**
-     * 停滞・エラー時の自動復旧 (最大2回):
-     * 通常は1回目=同じストリームで作り直して同じ位置から、
-     * 2回目=動画情報を取り直して新URLで再開。
-     * 403 (forceRefetch) は同じURLで直らないため、回数によらず即取り直す。
-     * それでも駄目ならエラー表示 (コピー可能)。
+     * 403復旧はしごを組み立てる (0.6.3)。
+     * 同じ画質で待って再取得 → 画質を落とす (720→480→360) → 音声のみ → HLS。
+     * 設定画質そのものは変えず、この動画の復旧中だけ代替を使う。
+     */
+    private fun buildRecoveryLadder(base: Quality): List<RecoveryStep> {
+        val steps = mutableListOf<RecoveryStep>()
+        val videoLadder = listOf(Quality.P720, Quality.P480, Quality.P360)
+        if (base == Quality.AUDIO) {
+            steps += RecoveryStep(Quality.AUDIO, false, 1_500, "音声のみで再取得")
+        } else {
+            val start = videoLadder.indexOf(base).coerceAtLeast(0)
+            for ((i, q) in videoLadder.drop(start).withIndex()) {
+                steps += RecoveryStep(
+                    q, false,
+                    waitMs = if (i == 0) 1_500 else 1_000,
+                    label = if (i == 0) "${q.label}で再取得" else "画質を落として再試行 (${q.label})",
+                )
+            }
+            steps += RecoveryStep(Quality.AUDIO, false, 1_000, "音声のみで再試行")
+        }
+        steps += RecoveryStep(base, true, 2_000, "HLSで再試行")
+        return steps
+    }
+
+    /**
+     * 停滞・エラー時の自動復旧。
+     *
+     * 403 (forceRefetch) は復旧はしご (0.6.3): 少し待って同じ画質で再取得し、
+     * 駄目なら画質を落とす→音声のみ→HLSと段階的に代替を試す。
+     * 2026-12-31実機で403が3回連続し、従来の最大2回では足りなかったため。
+     * 403以外の停滞・エラーは、まず同じストリームで作り直し、
+     * 駄目なら同じはしごへ入る。全段階失敗時のみエラー表示。
+     * 再生位置は保持する。
      */
     private fun recoverOrError(
         summary: String,
         operation: String,
         errorDetail: String? = null,
         forceRefetch: Boolean = false,
+        resumeOverrideMs: Long? = null,
     ) {
         if (isFinishing || isDestroyed) return
-        if (recoveryAttempts >= 2) {
-            DiagLog.log("player", "自動復旧上限 (2回) 到達 -> エラー表示")
+        val resumeMs = resumeOverrideMs ?: lastKnownPositionMs
+        if (recoveryAttempts == 0) recoveryResumeMs = resumeMs
+
+        // 403以外・初回・既存ストリームあり: まず同じストリームで作り直す (従来通り)
+        val currentDetail = detail
+        if (!forceRefetch && recoveryAttempts == 0 && recoverySteps.isEmpty() &&
+            currentDetail != null && surfaceReady
+        ) {
+            recoveryAttempts++
+            DiagLog.log(
+                "player",
+                "自動復旧 ${recoveryAttempts}回目 方式=同じストリームで作り直し" +
+                    " 画質=${currentDetail.streamLabel} resume=${resumeMs}ms 理由=$summary"
+            )
+            showBuffering(true, "再接続中…")
+            loadingLabel.text = "再接続中…"
+            loadingView.visibility = View.VISIBLE
+            errorView.visibility = View.GONE
+            startPlayback(currentDetail, resumeMs, "復旧: 同じストリームで作り直し")
+            return
+        }
+
+        if (recoverySteps.isEmpty()) {
+            recoverySteps = buildRecoveryLadder(quality)
+            recoveryStepIndex = 0
+            DiagLog.log(
+                "player",
+                "復旧はしご開始 基準画質=${quality.label} 全${recoverySteps.size}段: " +
+                    recoverySteps.joinToString(" -> ") { it.label }
+            )
+        }
+        if (recoveryStepIndex >= recoverySteps.size) {
+            DiagLog.log(
+                "player",
+                "復旧はしご全${recoverySteps.size}段失敗 -> エラー表示 (試行=${recoveryAttempts}回)"
+            )
             showError(summary, operation, errorDetail)
             return
         }
+
+        val step = recoverySteps[recoveryStepIndex]
+        recoveryStepIndex++
         recoveryAttempts++
-        val resumeMs = lastKnownPositionMs
+        val stepLabel = "再接続中… ${step.label} (${recoveryStepIndex}/${recoverySteps.size})"
         DiagLog.log(
             "player",
-            "自動復旧 ${recoveryAttempts}/2 開始 resume=${resumeMs}ms 理由=$summary"
+            "自動復旧 ${recoveryAttempts}回目 はしご${recoveryStepIndex}/${recoverySteps.size}段" +
+                " 方式=${if (step.forceHls) "HLS" else step.quality.label}" +
+                " 待機=${step.waitMs}ms resume=${resumeMs}ms 理由=$summary"
         )
-        showBuffering(true, "再接続中… (${recoveryAttempts}/2)")
-        loadingLabel.text = "再接続中… (${recoveryAttempts}/2)"
+        showBuffering(true, stepLabel)
+        loadingLabel.text = stepLabel
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
-        val currentDetail = detail
-        if (!forceRefetch && recoveryAttempts == 1 && currentDetail != null && surfaceReady) {
-            startPlayback(currentDetail, resumeMs, "復旧1: 同じストリームで作り直し")
-        } else {
-            // URL期限切れ等を想定して取り直す (surfaceが無い場合もこちら)。
-            // 古いキャッシュURLを使わないよう無効化してから再取得する。
+
+        // 少し待ってから取り直す (一時的な制限の可能性を考慮)。待機中に
+        // 手動操作・動画切替が入ったら token で無効化する。
+        val token = ++recoveryToken
+        val targetUrl = videoUrl
+        handler.postDelayed({
+            if (token != recoveryToken || isFinishing || isDestroyed || videoUrl != targetUrl) {
+                DiagLog.log("player", "予約した復旧を破棄 (手動操作/切替が入った)")
+                return@postDelayed
+            }
             YouTubeRepository.invalidateCache(videoUrl)
-            loadDetail(manual = false, resumeMs = resumeMs, forceRefresh = true)
-        }
+            loadDetail(
+                manual = false, resumeMs = resumeMs, forceRefresh = true,
+                overrideQuality = step.quality, forceHls = step.forceHls,
+                recoveryLabel = stepLabel,
+            )
+        }, step.waitMs)
     }
 
     private fun bufferingText(): String {
@@ -1336,6 +1466,16 @@ class PlayerActivity : Activity() {
                 lastBufferedProgressAtMs = now
             }
             lastKnownPositionMs = pos
+            // 復旧後に10秒以上再生が進んだら復旧成功として状態を戻す (0.6.3)。
+            // これが無いと、後で起きた別の停滞まで過去の試行回数を引きずる。
+            if (recoveryAttempts > 0 && p.isPlaying && pos > recoveryResumeMs + 10_000) {
+                DiagLog.log(
+                    "player",
+                    "復旧成功 (pos=${pos}ms、開始位置=${recoveryResumeMs}msから10秒進行)"
+                )
+                resetRecovery("復旧成功")
+                syncSession()
+            }
             // 10秒ごとのハートビート (位置/長さ/先読み/状態) を診断ログへ
             heartbeatCount++
             if (heartbeatCount % 20 == 0) {
@@ -1700,7 +1840,7 @@ class PlayerActivity : Activity() {
         refreshQualityButton()
         DiagLog.log("player", "画質切替 -> ${quality.label} pos=${lastKnownPositionMs}ms")
         Toast.makeText(this, "画質: ${quality.label}", Toast.LENGTH_SHORT).show()
-        recoveryAttempts = 0
+        resetRecovery("画質切替")
         loadDetail(manual = true, resumeMs = lastKnownPositionMs)
     }
 
@@ -1730,7 +1870,7 @@ class PlayerActivity : Activity() {
             "音声のみ一発切替 -> ${quality.label} pos=${pos}ms"
         )
         Toast.makeText(this, quality.label, Toast.LENGTH_SHORT).show()
-        recoveryAttempts = 0
+        resetRecovery("音声のみ切替")
         loadDetail(manual = true, resumeMs = pos.coerceAtLeast(0L))
     }
 
@@ -1922,7 +2062,7 @@ class PlayerActivity : Activity() {
         ThumbLoader.load(item.thumbnailUrl) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
-        recoveryAttempts = 0
+        resetRecovery("動画切替")
         completed = false
         tapAtMs = SystemClock.elapsedRealtime()
         showOverlayTemporarily()
@@ -1970,6 +2110,9 @@ class PlayerActivity : Activity() {
         sess.relatedLoaded = relatedLoaded
         sess.backStack = backStack.toList()
         sess.recoveryAttempts = recoveryAttempts
+        sess.recoverySteps = recoverySteps
+        sess.recoveryStepIndex = recoveryStepIndex
+        sess.recoveryResumeMs = recoveryResumeMs
         sess.prepared = prepared
         sess.userPaused = userPaused
         sess.completed = completed
@@ -2003,6 +2146,9 @@ class PlayerActivity : Activity() {
         backStack.clear()
         backStack.addAll(sess.backStack)
         recoveryAttempts = sess.recoveryAttempts
+        recoverySteps = sess.recoverySteps
+        recoveryStepIndex = sess.recoveryStepIndex
+        recoveryResumeMs = sess.recoveryResumeMs
         prepared = sess.prepared
         userPaused = sess.userPaused
         completed = sess.completed

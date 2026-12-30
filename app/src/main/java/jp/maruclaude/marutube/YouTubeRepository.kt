@@ -267,9 +267,10 @@ object YouTubeRepository {
         url: String,
         quality: Quality = Quality.P720,
         forceRefresh: Boolean = false,
+        forceHls: Boolean = false,
         callback: (detail: VideoDetail?, error: AppError?) -> Unit,
     ) {
-        if (!forceRefresh) {
+        if (!forceRefresh && !forceHls) {
             cachedDetail(url, quality)?.let { cached ->
                 DiagLog.log("video", "情報キャッシュ命中 画質=${cached.streamLabel}")
                 mainHandler.post { callback(cached, null) }
@@ -278,14 +279,15 @@ object YouTubeRepository {
         }
         DiagLog.log(
             "video",
-            "情報取得開始 host=${DiagLog.hostOf(url)} 画質設定=${quality.label}" +
+            "情報取得開始 host=${DiagLog.hostOf(url)} 画質設定=${if (forceHls) "HLS強制" else quality.label}" +
                 if (forceRefresh) " (再取得)" else ""
         )
         executor.execute {
-            val result = runCatching { videoBlocking(url, quality) }
+            val result = runCatching { videoBlocking(url, quality, forceHls) }
             result.fold(
                 onSuccess = { (detail, extractor) ->
-                    putCache(url, quality, detail, extractor)
+                    // HLS強制 (復旧はしごの最終段) の結果は通常キャッシュに入れない
+                    if (!forceHls) putCache(url, quality, detail, extractor)
                     DiagLog.log(
                         "video",
                         "情報取得成功 ${detail.streamLabel} live=${detail.isLive}"
@@ -443,7 +445,7 @@ object YouTubeRepository {
      * 直列に行うため、extractorから必要な項目だけ読む。
      * 選択優先順位は0.4のまま: ライブ=HLS → 一体型 → 分離型 → DASH → HLS。
      */
-    private fun videoBlocking(url: String, quality: Quality): Pair<VideoDetail, StreamExtractor> {
+    private fun videoBlocking(url: String, quality: Quality, forceHls: Boolean = false): Pair<VideoDetail, StreamExtractor> {
         init()
         val extractor = ServiceList.YouTube.getStreamExtractor(url)
         extractor.fetchPage()
@@ -502,6 +504,17 @@ object YouTubeRepository {
         if (isLive && !hlsUrl.isNullOrBlank()) {
             DiagLog.log("video", "選択=HLS (ライブ)")
             return makeDetail(hlsUrl, null, PlaybackKind.HLS, "HLS", 0, 0)
+        }
+
+        // 403復旧はしごの最終段 (0.6.3): 直接URLが全滅したときの代替として
+        // HLSマニフェスト再生を強制する。HLSが無ければ失敗として扱い、
+        // はしごを終わらせる (同じ直接URLを選び直しても意味が無いため)。
+        if (forceHls) {
+            if (!hlsUrl.isNullOrBlank()) {
+                DiagLog.log("video", "選択=HLS (復旧はしご最終段・強制)")
+                return makeDetail(hlsUrl, null, PlaybackKind.HLS, "HLS", 0, 0)
+            }
+            throw ExtractionException("HLSフォールバックがありません (hlsUrlなし)")
         }
 
         // Musicモード: 音声のみ設定なら音声ストリームだけを選ぶ (ライブは上のHLS優先)

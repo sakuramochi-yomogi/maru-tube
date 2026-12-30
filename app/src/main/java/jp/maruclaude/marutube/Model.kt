@@ -2,7 +2,7 @@ package jp.maruclaude.marutube
 
 /** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
 object Versions {
-    const val APP = "0.6.2"
+    const val APP = "0.6.3"
     const val EXTRACTOR = "v0.27.2"
 }
 
