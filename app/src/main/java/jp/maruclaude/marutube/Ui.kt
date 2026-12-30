@@ -63,17 +63,26 @@ object Ui {
             minHeight = dp(context, 48f)
         }
 
-    /** 丸画面用: ステータスバー等を消して全画面にする。 */
+    /**
+     * 丸画面用: ステータスバー等を消して全画面にする。
+     * 注意: setContentView前に window.insetsController を触ると
+     * DecorView未生成でNPEになる (0.2の再生クラッシュ原因)。
+     * 呼び出し側はsetContentView後に呼ぶこと。ここでも例外は握って落とさない。
+     */
     fun fullscreen(activity: Activity) {
-        activity.window.insetsController?.let { controller ->
-            controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            controller.systemBarsBehavior =
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        runCatching {
+            activity.window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
         }
-        @Suppress("DEPRECATION")
-        activity.window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        runCatching {
+            @Suppress("DEPRECATION")
+            activity.window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
     }
 
     /** 長押しで選択・コピーできるラベルにする。 */

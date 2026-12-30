@@ -72,10 +72,11 @@ class PlayerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.currentScreen = "プレイヤー画面"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        Ui.fullscreen(this)
         videoUrl = intent?.getStringExtra(EXTRA_URL) ?: ""
         setContentView(buildLayout())
+        Ui.fullscreen(this)
 
         val initialTitle = intent?.getStringExtra(EXTRA_TITLE)
         if (!initialTitle.isNullOrBlank()) titleLabel.text = initialTitle
@@ -205,6 +206,9 @@ class PlayerActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             visibility = View.GONE
+            // 動画・読み込み表示の上に確実に見えるよう不透明背景+前面
+            setBackgroundColor(Color.argb(235, 20, 10, 10))
+            elevation = Ui.dp(this@PlayerActivity, 24f).toFloat()
             setPadding(margin, margin, margin, margin)
             addView(Ui.label(this@PlayerActivity, "再生できませんでした", 17f, bold = true).apply {
                 gravity = Gravity.CENTER
@@ -343,13 +347,21 @@ class PlayerActivity : Activity() {
             mp.setSurface(surfaceView.holder.surface)
             mp.setDataSource(streamUrl)
             mp.setOnPreparedListener { preparedPlayer ->
-                prepared = true
-                loadingView.visibility = View.GONE
-                fitSurface(preparedPlayer.videoWidth, preparedPlayer.videoHeight)
-                preparedPlayer.start()
-                flashIcon("▶")
-                handler.removeCallbacks(progressTicker)
-                handler.post(progressTicker)
+                runCatching {
+                    prepared = true
+                    loadingView.visibility = View.GONE
+                    fitSurface(preparedPlayer.videoWidth, preparedPlayer.videoHeight)
+                    preparedPlayer.start()
+                    flashIcon("▶")
+                    handler.removeCallbacks(progressTicker)
+                    handler.post(progressTicker)
+                }.onFailure { e ->
+                    showError(
+                        "再生開始に失敗: ${e.javaClass.simpleName} ${e.message}",
+                        "再生開始: $videoUrl",
+                        "${e.javaClass.name}: ${e.message}",
+                    )
+                }
             }
             mp.setOnVideoSizeChangedListener { _, w, h -> fitSurface(w, h) }
             mp.setOnCompletionListener {
@@ -357,6 +369,8 @@ class PlayerActivity : Activity() {
                 updateProgress()
             }
             mp.setOnErrorListener { _, what, extra ->
+                prepared = false
+                handler.removeCallbacks(progressTicker)
                 showError(
                     "プレイヤーエラー (what=$what, extra=$extra)。一体型ストリームを再生できませんでした",
                     "再生: $videoUrl",
@@ -364,7 +378,7 @@ class PlayerActivity : Activity() {
                 true
             }
             mp.prepareAsync()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             showError(
                 "再生開始に失敗: ${e.javaClass.simpleName} ${e.message}",
                 "再生開始: $videoUrl",
@@ -413,10 +427,12 @@ class PlayerActivity : Activity() {
 
     private fun updateProgress() {
         val p = player ?: return
-        if (prepared && p.duration > 0) {
-            arcView.fraction = p.currentPosition.toFloat() / p.duration
+        runCatching {
+            if (prepared && p.duration > 0) {
+                arcView.fraction = p.currentPosition.toFloat() / p.duration
+            }
+            updateTimeLabel()
         }
-        updateTimeLabel()
     }
 
     private fun updateTimeLabel() {
@@ -435,6 +451,7 @@ class PlayerActivity : Activity() {
         errorLabel.text = text
         lastErrorReport = Ui.errorReport(this, operation, text, detail)
         errorView.visibility = View.VISIBLE
+        errorView.bringToFront()
     }
 
     override fun onPause() {

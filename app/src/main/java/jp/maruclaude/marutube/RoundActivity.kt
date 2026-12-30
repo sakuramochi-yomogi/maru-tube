@@ -46,10 +46,11 @@ class RoundActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.currentScreen = "丸画面"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        Ui.fullscreen(this)
         container = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         setContentView(container)
+        Ui.fullscreen(this)
         val query = intent?.getStringExtra(EXTRA_QUERY)
         if (!query.isNullOrBlank()) {
             doSearch(query)

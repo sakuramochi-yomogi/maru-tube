@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.ActivityOptions
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Outline
 import android.os.Bundle
 import android.view.Gravity
@@ -17,6 +18,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 
 /** メイン画面 (開いたとき): 検索・URL・結果リスト・丸画面起動。 */
@@ -34,6 +36,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.currentScreen = "メイン画面"
         setContentView(buildLayout())
         handleIntent(intent)
     }
@@ -56,6 +59,48 @@ class MainActivity : Activity() {
         root.addView(Ui.selectable(Ui.label(this, Ui.diagnostics(this), 11f, Ui.MUTED)).apply {
             setPadding(0, Ui.dp(this@MainActivity, 2f), 0, Ui.dp(this@MainActivity, 12f))
         })
+
+        // 前回クラッシュ記録があれば最上部に表示 (コピー・消去可能)
+        CrashLog.read(this)?.let { crashText ->
+            val crashSection = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = Ui.roundedBg(Color.rgb(60, 24, 24), 12f, this@MainActivity)
+                setPadding(pad, pad, pad, pad)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = Ui.dp(this@MainActivity, 12f) }
+            }
+            crashSection.addView(Ui.label(this, "前回クラッシュしました", 15f, bold = true))
+            val crashLabel = Ui.selectable(Ui.label(this, crashText, 11f, Ui.MUTED))
+            crashSection.addView(ScrollView(this).apply {
+                addView(crashLabel)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 160f)
+                ).apply {
+                    topMargin = Ui.dp(this@MainActivity, 6f)
+                    bottomMargin = Ui.dp(this@MainActivity, 8f)
+                }
+            })
+            val crashButtons = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            crashButtons.addView(Ui.button(this, "クラッシュ内容をコピー", accent = true).apply {
+                setOnClickListener {
+                    Ui.copyToClipboard(this@MainActivity, "まるチューブ クラッシュ記録", crashText)
+                }
+            })
+            crashButtons.addView(Ui.button(this, "消去").apply {
+                setOnClickListener {
+                    CrashLog.clear(this@MainActivity)
+                    crashSection.visibility = View.GONE
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = Ui.dp(this@MainActivity, 8f) }
+            })
+            crashSection.addView(crashButtons)
+            root.addView(crashSection)
+        }
 
         // 検索行
         val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }

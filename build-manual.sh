@@ -20,7 +20,7 @@ else
 fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 WORK="app/build/manual"
-OUT="app/build/outputs/apk/maru-tube-0.2.apk"
+OUT="app/build/outputs/apk/maru-tube-0.2.1.apk"
 PKG="jp.maruclaude.marutube"
 DEPS="deps"
 
@@ -59,7 +59,7 @@ sed "s|<manifest |<manifest package=\"$PKG\" |" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   --min-sdk-version 33 --target-sdk-version 35 \
-  --version-code 2 --version-name 0.2 \
+  --version-code 3 --version-name 0.2.1 \
   "$WORK/res.zip"
 
 CP="$ANDROID_JAR:$WORK/classes"
@@ -141,5 +141,5 @@ fi
   --ks-pass pass:android --key-pass pass:android \
   --out "$OUT" "$WORK/aligned.apk"
 
-cp "$OUT" "../maru-tube-0.2.apk"
-echo "done: $OUT (と ../maru-tube-0.2.apk)"
+cp "$OUT" "../maru-tube-0.2.1.apk"
+echo "done: $OUT (と ../maru-tube-0.2.1.apk)"

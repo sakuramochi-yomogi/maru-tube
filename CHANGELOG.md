@@ -1,5 +1,37 @@
 # まるチューブ バージョン履歴
 
+## 0.2.1 (2026-12-30) 再生クラッシュ修正版
+
+### 実機0.2の結果 (2026-12-30)
+- 検索までは行くが、再生しようとするとアプリが落ちる。
+  エラーメッセージの出場所も分からない、との報告。
+
+### 原因 (GitHub Actionsエミュレータで再現・特定)
+- CIを「検索→1件目タップ→再生画面判定」まで拡張し、0.2 APKで実行
+  (run 52750401058) したところクラッシュを再現。logcat:
+  `PlayerActivity` 起動直後に `Ui.fullscreen` (Ui.kt:68) で
+  `NullPointerException: DecorView.getWindowInsetsController() on a null object reference`。
+- `setContentView` 前に `window.insetsController` を触ると DecorView 未生成で
+  NPEになる。Kotlinの `?.` でも getter 自体が投げるため防げなかった。
+  丸画面 (RoundActivity) も同じ順序で、開くと落ちる状態だった。
+
+### 修正
+- Player/Round両Activityで `Ui.fullscreen` を `setContentView` 後に移動。
+  `Ui.fullscreen` 自体も例外を握って落とさないようにした。
+- 未捕捉例外ハンドラ (`CrashLog`) を追加: クラッシュ内容 (例外チェーン+
+  スタックトレース、アプリ版、画面名) をアプリ内ファイルに保存し、
+  次回起動時にメイン画面上部へ「前回クラッシュしました」として
+  選択・コピー可能な形で表示 (消去ボタン付き)。
+- プレイヤーのエラー表示を不透明背景+前面化し、読み込み表示と重ならないように。
+  MediaPlayerの開始例外・prepared時例外・エラーもエラー表示へ回す。
+- versionName 0.2.1 / versionCode 3。同じapplicationId・同じ署名鍵
+  (証明書SHA-256が0.2と同一、上書きインストール可能)。
+
+### 検証
+- ローカルビルド成功、`apksigner verify` OK、`aapt2 dump badging`
+  (versionCode 3 / versionName 0.2.1)、APK内リソース含有確認済み。
+- エミュレータ再生テスト結果は下記「0.2.1エミュレータ結果」に追記。
+
 ## 0.2 (2026-12-30) バグ修正版
 
 ### 実機0.1の結果 (2026-12-30)
