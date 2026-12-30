@@ -31,6 +31,15 @@
 - 全機能に診断ログ (操作/成功/失敗/理由)。URLやトークンは記録しない。
 - versionName 0.5 / versionCode 7。同じapplicationId・同じ署名鍵。
 
+### 検証
+- ローカルビルド成功、apksigner verify OK、badging versionCode 7 / 0.5、
+  APK内リソース含有確認。APK 5,648,489 bytes、
+  sha256 `e332fb78d02f043c41a8445261cfd781adc0805d4e14368576bbfdcb59ff1a7d`。
+- GitHub Actionsエミュレータテスト成功 (run 52770654956、commit f119b63):
+  0.5 UI存在確認 (履歴/再生リスト/画質/音声のみ)、履歴画面、丸画面
+  フォールバック、検索20件、プレイヤー到達、FATALなし。
+  再生自体はbot判定の影響で未確認の可能性がある。
+
 ## 0.4.1 (2026-12-30) 初回403対策
 
 ### 実機0.4の結果 (2026-12-30)
