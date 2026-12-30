@@ -135,9 +135,17 @@ done
 # 設定を開いて画質・音声継続・通知導線を確認し、閉じて戻す (0.6)
 SETTINGS_POS=$(center_of artifacts/01-launch.xml "⚙ 設定")
 if [ -n "$SETTINGS_POS" ]; then
-  adb shell input tap $SETTINGS_POS
-  sleep 3
-  dump_ui "01e-settings.xml"
+  # タップが効かないことがある (0.6.2 run 52851622536) ため、
+  # 設定の中身が見えるまで最大3回タップし直す
+  for i in 1 2 3; do
+    adb shell input tap $SETTINGS_POS
+    sleep 3
+    dump_ui "01e-settings.xml"
+    if grep -q "画質:" artifacts/01e-settings.xml; then break; fi
+    echo "settings not opened yet (try $i), retapping"
+    SETTINGS_POS=$(center_of artifacts/01e-settings.xml "⚙ 設定")
+    [ -n "$SETTINGS_POS" ] || break
+  done
   shot "01e-settings.png"
   for label in "画質:" "音声のみ" "画面OFFでも音声継続"; do
     if grep -q "$label" artifacts/01e-settings.xml; then
