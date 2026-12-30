@@ -37,7 +37,18 @@
   上書き可)、badging versionCode 12 / 0.6.2 / minSdk 33 / targetSdk 35、
   APK内publicsuffixes.gz・dex含有確認。依存はfetch-deps.shでsha256照合済み
   (29件OK)。APK 5,681,257 bytes、sha256 `e6a9900d79642c397ccb6726b5b8d5b6498f2b417eb753fdbaf36c249ea93be7`。
-- CI・GitHub: PENDING
+- 非公開GitHub push済み (本体commit 179b3e3、CI修正込み最終commit
+  fd3761f、private読み戻し確認済み)。
+- GitHub Actionsエミュレータテスト成功 (run 52852642289): 起動、設定
+  折りたたみ、履歴、再生リスト画面、丸画面フォールバック、検索20件
+  (次ページ有)、プレイヤー到達と下部コントロールバー
+  (音声のみ/画質/シャッフル/SeekBar) の存在確認、FATALなし。
+  プレイヤースクリーンショットでも下部バーが画面下部に収まることを確認。
+  再生自体はbot判定 (SignInConfirmNotBotException) で情報取得前に
+  止まり、エラー表示確認まで。初回2runはエミュレータ側要因
+  (Pixel Launcher ANRで前面に出ない、設定タップが効かない) で失敗し、
+  CIのリトライを強化して成功した (アプリ本体の変更ではない)。
+  メニュー配置の見た目は実機確認待ち。
 
 ## 0.6.1 (2026-12-31) 丸画面メニュー位置+YouTube式タップ+シャッフル/リピート
 
