@@ -1,5 +1,50 @@
 # まるチューブ バージョン履歴
 
+## 0.3 (2026-12-30) 診断強化+丸画面起動修正+再生停止対策
+
+### 実機0.2.1の結果 (2026-12-30)
+- 再生できたが途中で止まった (理由不明、エラー表示の有無も不明)。
+- 丸画面はサブディスプレイに映らなかった。
+- 要望: もっと診断情報を出せるように。
+
+### 変更
+- 診断ログ基盤 (`DiagLog`): 時刻付きイベントを直近200件リングバッファ+
+  ファイル保存。記録対象はアプリ起動、検索開始/成功件数/失敗、動画情報取得
+  (画質ラベル・ホスト名のみ。ストリームURL全体やトークンは記録しない)、
+  プレイヤー prepared/buffering%/onInfo/onError/completion、再生・一時停止・
+  シーク、surface生成/破棄、Activityライフサイクル、再生位置ハートビート
+  (10秒ごと: 位置/長さ/buffering%)、丸画面起動の試行と結果、
+  RoundActivity onCreate時のdisplayId・画面サイズ・density。
+  メイン画面に「診断をコピー」ボタン (版・端末情報・直近ログ全文)。
+  プレイヤーと丸画面にも小さな診断行 (タップでコピー)。
+  エラー報告とクラッシュ記録にも直近診断ログを添付。
+- 丸画面起動をまるチャーム実績パターンに変更: RoundActivityを
+  `singleInstance` + `exported=true` + `showWhenLocked`/`turnScreenOn` +
+  `configChanges`一式にし、起動時は `setLaunchDisplayId(2)` に加え
+  `launchBounds=Rect(0,0,466,466)` と反射で `setLaunchWindowingMode(1)`、
+  Intentに `NEW_TASK|CLEAR_TASK`。従来は単一タスクに引きずられて
+  displayIdが無視されていた可能性が高い。起動前にdisplayId=2の有無と
+  stateを診断ログとメイン画面ステータスに表示し、無い環境では理由を出して
+  通常起動にフォールバック。プレイヤーも同パターンにし、丸画面から開いた
+  ときは同じdisplayへ出す。
+- 再生停止対策: `MediaPlayer.setWakeMode(PARTIAL_WAKE_LOCK)`
+  (WAKE_LOCK権限追加、FLAG_KEEP_SCREEN_ON維持)。buffering%表示
+  (「読み込み中… N%」)。停滞検知 (再生中なのに位置が10秒進まない) と
+  onError時に自動復旧を最大2回試行: 1回目は同じURLで再prepareして
+  同じ位置から、2回目は動画情報を取り直して新URLで再開。
+  各段階を診断ログと画面表示に出し、駄目ならエラー表示 (コピー可能)。
+- versionName 0.3 / versionCode 4。同じapplicationId・同じ署名鍵。
+- 設計書で0.3予定だった720p分離型 (Media3移行) は後ろ倒し。
+  本版は診断と安定化を優先した。
+
+### 検証
+- ローカルビルド成功、`apksigner verify` OK (証明書は0.2.1と同一)、
+  `aapt2 dump badging` (versionCode 4 / versionName 0.3)、
+  APK内リソース (publicsuffixes.gz等) 含有確認済み。
+- CI拡張: 「診断をコピー」ボタンの存在確認と「丸画面で開く」タップ
+  (エミュレータにdisplayId=2は無いのでフォールバック/通常起動を確認) を追加。
+  結果は下記に追記する。
+
 ## 0.2.1 (2026-12-30) 再生クラッシュ修正版
 
 ### 実機0.2の結果 (2026-12-30)

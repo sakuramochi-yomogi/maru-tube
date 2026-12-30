@@ -55,6 +55,9 @@ object CrashLog {
             }
             appendLine("スタックトレース:")
             append(stack)
+            appendLine()
+            appendLine("--- 直近の診断ログ ---")
+            append(DiagLog.dump(60))
         }
         File(context.filesDir, FILE_NAME).writeText(text)
     }

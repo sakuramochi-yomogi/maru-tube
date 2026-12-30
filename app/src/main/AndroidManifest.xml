@@ -3,6 +3,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 再生中のCPUスリープ防止 (MediaPlayer.setWakeMode用、0.3) -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <queries>
         <intent>
@@ -48,16 +50,26 @@
             </intent-filter>
         </activity>
 
+        <!-- 丸画面: まるチャーム実績パターン。singleInstanceで別タスクにし、
+             launchDisplayId=2が単一タスクに引きずられて無視されるのを避ける。
+             閉じた状態 (ロック中) でも出せるよう showWhenLocked / turnScreenOn。 -->
         <activity
             android:name=".RoundActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden"
             android:screenOrientation="portrait" />
 
+        <!-- プレイヤーも丸画面から開いたときに同じdisplayへ出せるよう同パターン -->
         <activity
             android:name=".PlayerActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden"
             android:screenOrientation="portrait" />
     </application>
 </manifest>

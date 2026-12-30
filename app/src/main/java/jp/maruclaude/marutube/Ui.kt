@@ -104,15 +104,27 @@ object Ui {
             if (!detail.isNullOrBlank() && detail != summary) {
                 appendLine("詳細:")
                 append(detail)
+                appendLine()
             }
+            appendLine("--- 直近の診断ログ ---")
+            append(DiagLog.dump(60))
         }
 
-    /** 診断表示 (短く): アプリ版 / Extractor版 / displayId / 画面サイズ */
-    fun diagnostics(activity: Activity): String {
-        val display = activity.display
-        val bounds = activity.windowManager.currentWindowMetrics.bounds
-        return "まるチューブ ${Versions.APP} / Extractor ${Versions.EXTRACTOR}" +
-            " / displayId=${display?.displayId ?: -1}" +
-            " / ${bounds.width()}x${bounds.height()}"
-    }
+    /** 診断表示 (短く): アプリ版 / Extractor版 / displayId / 画面サイズ / density */
+    fun diagnostics(activity: Activity): String =
+        "まるチューブ ${Versions.APP} / Extractor ${Versions.EXTRACTOR} / " +
+            DiagLog.displayInfo(activity)
+
+    /**
+     * 小さな診断行 (プレイヤー/丸画面用)。タップで診断報告全文をコピーする。
+     * 表示は要点だけ、コピーには直近ログ全文が入る。
+     */
+    fun diagLine(activity: Activity): TextView =
+        label(activity, diagnostics(activity) + " (タップで診断コピー)", 10f, MUTED).apply {
+            gravity = Gravity.CENTER
+            setShadowLayer(6f, 0f, 2f, android.graphics.Color.BLACK)
+            setOnClickListener {
+                copyToClipboard(activity, "まるチューブ 診断報告", DiagLog.report(activity))
+            }
+        }
 }

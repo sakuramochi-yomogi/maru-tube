@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # GitHub Actions エミュレータ上でのスモークテスト。
-# 最新APKをインストールし、メイン画面起動→検索("test")→1件目タップ→
-# 再生画面到達までを自動操作する (0.2.1で再生フェーズ追加)。
+# 最新APKをインストールし、メイン画面起動→診断コピー確認→丸画面ボタン
+# (エミュレータにdisplayId=2は無いのでフォールバック確認)→検索("test")→
+# 1件目タップ→再生画面到達までを自動操作する (0.3で診断/丸画面フェーズ追加)。
 # 判定: publicsuffixes エラー / FATAL EXCEPTION / プロセス死亡 /
 #       再生画面に到達しない場合は失敗。
 # YouTube側要因 (bot判定等) の検索・再生失敗は、エラー表示が正しく
@@ -89,8 +90,52 @@ sleep 5
 shot "01-launch.png"
 dump_ui "01-launch.xml"
 
+# --- 診断/丸画面フェーズ (0.3) ---
+DIAG_OK=0
+if grep -q "診断をコピー" artifacts/01-launch.xml; then DIAG_OK=1; fi
+echo "diagnostics copy button present: $DIAG_OK"
+
+ROUND_OUTCOME="not-tried"
+POS=$(center_of artifacts/01-launch.xml "● 丸画面で開く")
+if [ -z "$POS" ]; then
+  echo "::error::round button not found in UI hierarchy"
+  ROUND_OUTCOME="no-button"
+else
+  echo "tapping round button at $POS"
+  adb shell input tap $POS
+  sleep 6
+  dump_ui "01b-round.xml"
+  shot "01b-round.png"
+  # immersive確認ダイアログが出ていたら閉じる
+  GOTIT=$(center_of artifacts/01b-round.xml "Got it")
+  if [ -n "$GOTIT" ]; then
+    adb shell input tap $GOTIT
+    sleep 2
+    dump_ui "01b-round.xml"
+    shot "01b-round.png"
+  fi
+  if grep -q "見つからないため通常起動" artifacts/01b-round.xml; then
+    ROUND_OUTCOME="fallback-status"
+  elif grep -q "音声検索" artifacts/01b-round.xml; then
+    ROUND_OUTCOME="round-opened"
+  elif grep -q "丸画面へ起動を投げました" artifacts/01b-round.xml; then
+    ROUND_OUTCOME="launched-status"
+  else
+    ROUND_OUTCOME="unknown"
+  fi
+  echo "=== round outcome: $ROUND_OUTCOME ==="
+  grep -o 'text="[^"]*"' artifacts/01b-round.xml | head -20 || true
+  # メイン画面へ戻して検索フェーズへ
+  adb shell input keyevent 4
+  sleep 2
+  adb shell am start -n "$PKG/.MainActivity"
+  sleep 4
+  dump_ui "01c-main.xml"
+  shot "01c-main.png"
+fi
+
 # 検索欄 (最初のEditText) をタップして "test" を入力
-POS=$(center_of artifacts/01-launch.xml "android.widget.EditText")
+POS=$(center_of artifacts/01c-main.xml "android.widget.EditText")
 if [ -z "$POS" ]; then
   echo "::error::search input not found in UI hierarchy"
   cat artifacts/01-launch.xml || true
@@ -183,6 +228,17 @@ echo "=== playback outcome: $PLAY_OUTCOME (time=$PLAY_TIME) ==="
 grep -o 'text="[^"]*"' artifacts/04-player.xml 2>/dev/null | head -20 || true
 
 FAIL=0
+if [ "$DIAG_OK" != "1" ]; then
+  echo "::error::diagnostics copy button (診断をコピー) not found on main screen"
+  FAIL=1
+fi
+case "$ROUND_OUTCOME" in
+  fallback-status|round-opened|launched-status)
+    echo "round button outcome OK: $ROUND_OUTCOME" ;;
+  *)
+    echo "::error::round button did not reach fallback/round state: $ROUND_OUTCOME"
+    FAIL=1 ;;
+esac
 if grep -qi "publicsuffixes" artifacts/03-search.xml artifacts/logcat.txt; then
   echo "::error::publicsuffixes error still present (0.1 bug not fixed)"
   FAIL=1

@@ -64,8 +64,15 @@ object YouTubeRepository {
 
     /** 結果はメインスレッドで返す。error が非nullなら失敗 (短い日本語+例外種別)。 */
     fun search(query: String, callback: (items: List<VideoItem>, error: AppError?) -> Unit) {
+        DiagLog.log("search", "開始 (キーワード${query.length}文字)")
         executor.execute {
             val result = runCatching { searchBlocking(query) }
+            result.fold(
+                onSuccess = { DiagLog.log("search", "成功 ${it.size}件") },
+                onFailure = {
+                    DiagLog.log("search", "失敗 ${it.javaClass.simpleName}: ${it.message}")
+                },
+            )
             mainHandler.post {
                 result.fold(
                     onSuccess = { callback(it, null) },
@@ -76,8 +83,21 @@ object YouTubeRepository {
     }
 
     fun video(url: String, callback: (detail: VideoDetail?, error: AppError?) -> Unit) {
+        DiagLog.log("video", "情報取得開始 host=${DiagLog.hostOf(url)}")
         executor.execute {
             val result = runCatching { videoBlocking(url) }
+            result.fold(
+                onSuccess = {
+                    DiagLog.log(
+                        "video",
+                        "情報取得成功 画質=${it.streamLabel} ${it.width}x${it.height}" +
+                            " live=${it.isLive} streamHost=${DiagLog.hostOf(it.streamUrl)}"
+                    )
+                },
+                onFailure = {
+                    DiagLog.log("video", "情報取得失敗 ${it.javaClass.simpleName}: ${it.message}")
+                },
+            )
             mainHandler.post {
                 result.fold(
                     onSuccess = { callback(it, null) },

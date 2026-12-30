@@ -1,7 +1,7 @@
 package jp.maruclaude.marutube
 
 import android.app.Activity
-import android.app.ActivityOptions
+import android.hardware.display.DisplayManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -38,7 +38,19 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         CrashLog.currentScreen = "メイン画面"
         setContentView(buildLayout())
+        DiagLog.log("main", "onCreate ${DiagLog.displayInfo(this)}")
         handleIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CrashLog.currentScreen = "メイン画面"
+        DiagLog.log("main", "onResume ${DiagLog.displayInfo(this)}")
+    }
+
+    override fun onPause() {
+        DiagLog.log("main", "onPause")
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -168,6 +180,19 @@ class MainActivity : Activity() {
         }
         root.addView(roundButton)
 
+        // 診断コピー: 版・端末情報・直近ログ全文 (0.3)
+        val diagButton = Ui.button(this, "診断をコピー").apply {
+            setOnClickListener {
+                DiagLog.log("main", "診断をコピー")
+                Ui.copyToClipboard(this@MainActivity, "まるチューブ 診断報告", DiagLog.report(this@MainActivity))
+                setStatus("診断をコピーしました。貼って送ってください")
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        root.addView(diagButton)
+
         progress = ProgressBar(this).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -242,13 +267,41 @@ class MainActivity : Activity() {
             if (q.isNotEmpty() && extractYoutubeUrl(q) == null) {
                 putExtra(RoundActivity.EXTRA_QUERY, q)
             }
+            // まるチャーム実績: 別タスクとして丸画面へ投げる
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val displayManager = getSystemService(DisplayManager::class.java)
+        val allIds = runCatching {
+            displayManager?.displays?.joinToString(",") { it.displayId.toString() }
+        }.getOrNull() ?: "(取得失敗)"
+        val roundDisplay = runCatching {
+            displayManager?.getDisplay(RoundLaunch.ROUND_DISPLAY_ID)
+        }.getOrNull()
+        DiagLog.log(
+            "round",
+            "起動試行 displays=[$allIds] display2=" +
+                if (roundDisplay == null) "なし"
+                else "state=${roundDisplay.state} name=${roundDisplay.name}"
+        )
+        if (roundDisplay == null) {
+            // エミュレータ等 displayId=2 が無い環境: 理由を出して通常起動
+            DiagLog.log("round", "displayId=2が無いため通常起動にフォールバック")
+            setError(
+                "丸画面で開く",
+                "丸画面 (displayId=2) が見つからないため通常起動します (displays=[$allIds])",
+            )
+            startActivity(intent)
+            return
         }
         try {
-            val options = ActivityOptions.makeBasic().setLaunchDisplayId(2)
-            startActivity(intent, options.toBundle())
-            setStatus("丸画面 (displayId=2) で開きました。閉じて確認してください")
+            startActivity(intent, RoundLaunch.options().toBundle())
+            DiagLog.log("round", "起動を投げた (displayId=2, 466x466, 全画面モード)")
+            setStatus(
+                "丸画面へ起動を投げました (display2 state=${roundDisplay.state})。" +
+                    "閉じて確認してください。映らない場合は「診断をコピー」を貼ってください"
+            )
         } catch (e: Exception) {
-            // displayId=2 で開けない環境では通常起動にフォールバック
+            DiagLog.log("round", "起動例外 ${e.javaClass.simpleName}: ${e.message} -> 通常起動")
             setError(
                 "丸画面で開く",
                 "丸画面で開けなかったため通常起動します: ${e.javaClass.simpleName} ${e.message}",
@@ -259,6 +312,7 @@ class MainActivity : Activity() {
     }
 
     private fun openPlayer(url: String, title: String?, thumbnailUrl: String?) {
+        DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)}")
         startActivity(Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_URL, url)
             putExtra(PlayerActivity.EXTRA_TITLE, title)

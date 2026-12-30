@@ -5,7 +5,9 @@ import android.app.Application
 class MaruTubeApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        DiagLog.init(this)
         CrashLog.install(this)
+        DiagLog.log("app", "起動 v${Versions.APP} / Extractor ${Versions.EXTRACTOR}")
         YouTubeRepository.init()
     }
 }

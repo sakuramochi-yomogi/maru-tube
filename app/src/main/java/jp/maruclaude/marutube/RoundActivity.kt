@@ -51,6 +51,8 @@ class RoundActivity : Activity() {
         container = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         setContentView(container)
         Ui.fullscreen(this)
+        // 実際にどのdisplay・サイズで開いたかを記録 (丸画面に映ったかの判定材料)
+        DiagLog.log("round", "RoundActivity onCreate ${DiagLog.displayInfo(this)}")
         val query = intent?.getStringExtra(EXTRA_QUERY)
         if (!query.isNullOrBlank()) {
             doSearch(query)
@@ -62,11 +64,24 @@ class RoundActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        DiagLog.log("round", "RoundActivity onNewIntent ${DiagLog.displayInfo(this)}")
         val query = intent.getStringExtra(EXTRA_QUERY)
         if (!query.isNullOrBlank()) doSearch(query)
     }
 
+    override fun onResume() {
+        super.onResume()
+        CrashLog.currentScreen = "丸画面"
+        DiagLog.log("round", "RoundActivity onResume ${DiagLog.displayInfo(this)}")
+    }
+
+    override fun onPause() {
+        DiagLog.log("round", "RoundActivity onPause")
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        DiagLog.log("round", "RoundActivity onDestroy")
         speechRecognizer?.destroy()
         speechRecognizer = null
         super.onDestroy()
@@ -113,8 +128,7 @@ class RoundActivity : Activity() {
             setOnClickListener { startVoiceSearch() }
         }
         column.addView(mic)
-        column.addView(Ui.selectable(Ui.label(this, Ui.diagnostics(this), 10f, Ui.MUTED)).apply {
-            gravity = Gravity.CENTER
+        column.addView(Ui.diagLine(this).apply {
             setPadding(0, Ui.dp(this@RoundActivity, 14f), 0, 0)
         })
         container.addView(column)
@@ -188,11 +202,24 @@ class RoundActivity : Activity() {
     private fun showCarousel(items: List<VideoItem>) {
         container.removeAllViews()
         val carousel = CarouselView(this, items) { item ->
-            startActivity(Intent(this, PlayerActivity::class.java).apply {
+            val intent = Intent(this, PlayerActivity::class.java).apply {
                 putExtra(PlayerActivity.EXTRA_URL, item.url)
                 putExtra(PlayerActivity.EXTRA_TITLE, item.title)
                 putExtra(PlayerActivity.EXTRA_THUMBNAIL, item.thumbnailUrl)
-            })
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            val onRound = runCatching { display?.displayId }.getOrNull() ==
+                RoundLaunch.ROUND_DISPLAY_ID
+            DiagLog.log("round", "カルーセルから再生 onRound=$onRound")
+            if (onRound) {
+                runCatching { startActivity(intent, RoundLaunch.options().toBundle()) }
+                    .onFailure {
+                        DiagLog.log("round", "プレイヤー丸画面起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+                        startActivity(intent)
+                    }
+            } else {
+                startActivity(intent)
+            }
         }
         container.addView(
             carousel,
@@ -221,6 +248,7 @@ class RoundActivity : Activity() {
     }
 
     private fun startVoiceSearch() {
+        DiagLog.log("round", "音声検索開始")
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
