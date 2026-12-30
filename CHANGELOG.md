@@ -35,6 +35,16 @@
   APK内publicsuffixes.gz・dex含有確認。依存はfetch-deps.shでsha256照合済み
   (29件OK)。APK 5,685,353 bytes、
   sha256 `c68af2f552515067127c86cc8884d1339993fbbdf195b38409c3d8b34f0f9eb3`。
+- 非公開GitHub push済み (本体commit 5d1235b、CI修正込み最終commit c15f530、
+  private読み戻し確認済み)。
+- GitHub Actionsエミュレータテスト成功 (run 52862224816): 起動、設定
+  折りたたみ、履歴、再生リスト画面、丸画面フォールバック、検索20件
+  (次ページ有)、プレイヤー到達と下部コントロールバー、エラー画面の
+  「もう一度試す」ボタン表示、FATALなし。再生自体はbot判定
+  (SignInConfirmNotBotException) で情報取得前に止まり、エラー表示確認まで。
+  初回run 52861140107はPixel Launcher ANRダイアログが居座って失敗したため、
+  CIでhide_error_dialogs有効化+ANRはClose appで閉じるよう強化して成功
+  (アプリ本体の変更ではない)。復旧はしごの実効は実機確認待ち。
 
 ## 0.6.2 (2026-12-31) プレイヤーメニュー配置の見直し
 
