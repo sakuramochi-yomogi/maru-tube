@@ -240,6 +240,29 @@ class MainActivity : Activity() {
         root.addView(qualityRow)
         updateQualityLabel()
 
+        // 画面OFFでも音声継続 (0.5.1、既定ON)
+        val bgAudioButton = Ui.button(this, "").apply {
+            fun refresh() {
+                text = "画面OFFでも音声継続: " +
+                    if (Store.backgroundAudio(this@MainActivity)) "ON" else "OFF"
+            }
+            refresh()
+            setOnClickListener {
+                val next = !Store.backgroundAudio(this@MainActivity)
+                Store.setBackgroundAudio(this@MainActivity, next)
+                refresh()
+                setStatus(
+                    if (next) "画面OFF/閉じても音声だけ続けます (電池消費は増えます)"
+                    else "画面OFF/閉じたら再生を止めます"
+                )
+                if (next) requestNotificationPermission()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        root.addView(bgAudioButton)
+
         // 表示切替: 検索結果 / 履歴・続きから / 再生リスト
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -379,12 +402,19 @@ class MainActivity : Activity() {
         url: String, title: String?, thumbnailUrl: String?, resumeMs: Long = 0L,
     ) {
         DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)} resume=${resumeMs}ms")
-        startActivity(Intent(this, PlayerActivity::class.java).apply {
-            putExtra(PlayerActivity.EXTRA_URL, url)
-            putExtra(PlayerActivity.EXTRA_TITLE, title)
-            putExtra(PlayerActivity.EXTRA_THUMBNAIL, thumbnailUrl)
-            putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
-        })
+        val tapMs = android.os.SystemClock.elapsedRealtime()
+        // 既存プレイヤーが残っていたら終了させてから開く (二重生成防止)
+        PlayerActivity.finishExistingThen {
+            runCatching {
+                startActivity(Intent(this, PlayerActivity::class.java).apply {
+                    putExtra(PlayerActivity.EXTRA_URL, url)
+                    putExtra(PlayerActivity.EXTRA_TITLE, title)
+                    putExtra(PlayerActivity.EXTRA_THUMBNAIL, thumbnailUrl)
+                    putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
+                    putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
+                })
+            }
+        }
     }
 
     private fun updateQualityLabel() {

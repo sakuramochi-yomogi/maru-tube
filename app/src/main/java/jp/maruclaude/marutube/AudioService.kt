@@ -12,9 +12,11 @@ import android.os.Build
 import android.os.IBinder
 
 /**
- * Musicモード (音声のみ) の画面OFF継続用フォアグラウンドサービス (0.5)。
+ * 画面OFF/フリップ閉じでも音声再生を継続するためのフォアグラウンド
+ * サービス (0.5 Musicモード用、0.5.1で動画モードにも統合)。
  * プレイヤー本体はPlayerActivityが持ち、ここは通知と生存保証だけを担う。
  * 通知の「停止」でプレイヤーへ停止要求を送る (onStopRequest)。
+ * 二重起動しないよう、開始済みなら通知の更新だけ行う。
  */
 class AudioService : Service() {
 
@@ -30,7 +32,10 @@ class AudioService : Service() {
             else -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE) ?: "まるチューブ"
                 startForegroundWith(title)
-                DiagLog.log("music", "フォアグラウンドサービス開始")
+                if (!running) {
+                    running = true
+                    DiagLog.log("music", "フォアグラウンドサービス開始")
+                }
             }
         }
         return START_NOT_STICKY
@@ -56,7 +61,7 @@ class AudioService : Service() {
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText("音声のみ再生中")
+            .setContentText("再生中 (画面OFFでも音声継続)")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openIntent)
             .addAction(
@@ -77,6 +82,7 @@ class AudioService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         DiagLog.log("music", "フォアグラウンドサービス終了")
         super.onDestroy()
     }
@@ -90,18 +96,32 @@ class AudioService : Service() {
         /** PlayerActivityが登録する停止コールバック。 */
         var onStopRequest: (() -> Unit)? = null
 
+        /** 開始済みかどうか (二重起動防止)。プロセス内だけの状態。 */
+        @Volatile
+        var running: Boolean = false
+            private set
+
         fun start(context: Context, title: String) {
+            // 通知許可が無いと通知は見えないが、サービス自体は動く。切り分け用に記録。
+            if (Build.VERSION.SDK_INT >= 33 &&
+                context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                DiagLog.log("music", "通知許可なし (通知は表示されないが音声継続は有効)")
+            }
             runCatching {
                 context.startForegroundService(
                     Intent(context, AudioService::class.java)
                         .putExtra(EXTRA_TITLE, title)
                 )
+                if (running) DiagLog.log("music", "サービス開始済みのため通知だけ更新")
             }.onFailure {
                 DiagLog.log("music", "サービス開始失敗 ${it.javaClass.simpleName}: ${it.message}")
             }
         }
 
         fun stop(context: Context) {
+            if (!running) return
             runCatching { context.stopService(Intent(context, AudioService::class.java)) }
         }
     }

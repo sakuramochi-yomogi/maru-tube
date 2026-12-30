@@ -2,6 +2,7 @@ package jp.maruclaude.marutube
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -60,6 +61,38 @@ class PlayerActivity : Activity() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_THUMBNAIL = "thumbnail"
         const val EXTRA_RESUME_MS = "resume_ms"
+        /** タップ時刻 (elapsedRealtime)。開始までの所要時間計測用。 */
+        const val EXTRA_TAP_MS = "tap_ms"
+
+        /** 現在生きているプレイヤー (二重生成防止用、弱参照)。 */
+        private var activeRef: java.lang.ref.WeakReference<PlayerActivity>? = null
+        private var pendingAfterDestroy: (() -> Unit)? = null
+
+        /**
+         * 既存プレイヤーが別display等で残っている場合は、先に終了させてから
+         * 次を開く (0.5.1)。残したまま丸画面へ開くとタスクを引きずって
+         * boundsが崩れたり (552x1188)、二重に情報取得が走ったりしたため。
+         */
+        fun finishExistingThen(action: () -> Unit) {
+            val active = activeRef?.get()
+            if (active == null || active.isFinishing || active.isDestroyed) {
+                action()
+                return
+            }
+            DiagLog.log(
+                "player",
+                "既存プレイヤーを終了してから開く ${DiagLog.displayInfo(active)}"
+            )
+            pendingAfterDestroy = action
+            active.finish()
+            Handler(Looper.getMainLooper()).postDelayed({
+                pendingAfterDestroy?.let {
+                    pendingAfterDestroy = null
+                    DiagLog.log("player", "既存プレイヤー終了待ちタイムアウト、そのまま開く")
+                    runCatching { it() }
+                }
+            }, 1_200)
+        }
     }
 
     private lateinit var container: FrameLayout
@@ -105,6 +138,15 @@ class PlayerActivity : Activity() {
     private var initialResumeMs = 0L
     private var relatedItems: List<VideoItem> = emptyList()
     private var relatedIndex = -1
+    private var relatedLoaded = false
+    /** 画面OFF/裏で音声継続中か (0.5.1)。 */
+    private var backgroundPlaying = false
+    // 開始までの所要時間計測 (0.5.1)
+    private var tapAtMs = 0L
+    private var loadStartedAtMs = 0L
+    private var infoDoneAtMs = 0L
+    private var playbackStartedAtMs = 0L
+    private var timingLogged = false
     private val backStack = mutableListOf<VideoItem>()
     private lateinit var qualityButton: android.widget.Button
     private lateinit var volumeKeys: VolumeLongPress
@@ -123,8 +165,10 @@ class PlayerActivity : Activity() {
         CrashLog.currentScreen = "プレイヤー画面"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Ui.prepareWindow(this)
+        activeRef = java.lang.ref.WeakReference(this)
         videoUrl = intent?.getStringExtra(EXTRA_URL) ?: ""
         initialResumeMs = intent?.getLongExtra(EXTRA_RESUME_MS, 0L) ?: 0L
+        tapAtMs = intent?.getLongExtra(EXTRA_TAP_MS, 0L) ?: 0L
         quality = Store.quality(this)
         fillMode = Store.fillMode(this)
         volumeKeys = VolumeLongPress(
@@ -145,7 +189,9 @@ class PlayerActivity : Activity() {
         }
         setContentView(buildLayout())
         Ui.fullscreen(this)
+        Ui.forceRoundWindow(this)
         DiagLog.log("player", "onCreate ${DiagLog.displayInfo(this)} host=${DiagLog.hostOf(videoUrl)}")
+        logNotificationPermission()
 
         val initialTitle = intent?.getStringExtra(EXTRA_TITLE)
         if (!initialTitle.isNullOrBlank()) titleLabel.text = initialTitle
@@ -153,6 +199,43 @@ class PlayerActivity : Activity() {
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
         loadDetail(resumeMs = initialResumeMs)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val newUrl = intent.getStringExtra(EXTRA_URL) ?: return
+        DiagLog.log("player", "onNewIntent ${DiagLog.displayInfo(this)} host=${DiagLog.hostOf(newUrl)}")
+        if (newUrl != videoUrl) {
+            tapAtMs = intent.getLongExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
+            switchTo(
+                VideoItem(
+                    newUrl,
+                    intent.getStringExtra(EXTRA_TITLE) ?: "",
+                    "",
+                    -1,
+                    intent.getStringExtra(EXTRA_THUMBNAIL),
+                ),
+                "新しいリンク",
+            )
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        Ui.forceRoundWindow(this)
+        DiagLog.log("player", "構成変更 ${DiagLog.displayInfo(this)}")
+        detail?.let { fitSurface(it.width, it.height) }
+    }
+
+    /** 通知許可の状態を記録する。許可要求はメイン画面側で行う (丸画面では出さない)。 */
+    private fun logNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            DiagLog.log("music", "通知許可なし (メイン画面で許可すると通知が出る。音声継続自体は有効)")
+        }
     }
 
     private fun buildLayout(): View {
@@ -408,7 +491,14 @@ class PlayerActivity : Activity() {
                 }
             },
         )
-        var arcSeeking = false
+        // アークシーク (0.5.1で誤操作対策): 縁に触れただけでは飛ばない。
+        // 縁からドラッグして一定量動いたらシーク候補になり、指を離した時点で
+        // 1回だけシークする。ドラッグ中は目標位置のプレビューだけ出す。
+        var arcCandidate = false
+        var arcEngaged = false
+        var arcStartFraction = 0f
+        var arcTargetFraction = 0f
+        var arcFromMs = 0L
         container.setOnTouchListener { _, event ->
             scaleDetector.onTouchEvent(event)
             if (scaleDetector.isInProgress) return@setOnTouchListener true
@@ -418,37 +508,93 @@ class PlayerActivity : Activity() {
             val dist = hypot(event.x - cx, event.y - cy)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    arcSeeking = dist > radius * 0.80f && prepared
-                    if (arcSeeking) seekByAngle(event.x - cx, event.y - cy)
+                    arcCandidate = dist > radius * 0.80f && prepared
+                    arcEngaged = false
+                    if (arcCandidate) {
+                        arcStartFraction = angleFraction(event.x - cx, event.y - cy)
+                        arcTargetFraction = arcStartFraction
+                        arcFromMs = player?.currentPosition ?: 0L
+                        return@setOnTouchListener true
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (arcSeeking) seekByAngle(event.x - cx, event.y - cy)
+                    if (arcCandidate) {
+                        arcTargetFraction = angleFraction(event.x - cx, event.y - cy)
+                        var delta = kotlin.math.abs(arcTargetFraction - arcStartFraction)
+                        if (delta > 0.5f) delta = 1f - delta
+                        // 全周の1.5% (約5秒/5分動画) 以上動いたらシーク候補として確定
+                        if (delta > 0.015f) arcEngaged = true
+                        if (arcEngaged) previewArcSeek(arcTargetFraction)
+                        return@setOnTouchListener true
+                    }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (arcSeeking) {
-                        arcSeeking = false
+                MotionEvent.ACTION_UP -> {
+                    if (arcCandidate) {
+                        val engaged = arcEngaged
+                        arcCandidate = false
+                        arcEngaged = false
+                        if (engaged) {
+                            commitArcSeek(arcTargetFraction, arcFromMs)
+                        } else {
+                            // 縁への単なるタップ: シークせず通常タップとして扱う
+                            showOverlayTemporarily()
+                            togglePlayPause()
+                        }
+                        return@setOnTouchListener true
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (arcCandidate) {
+                        arcCandidate = false
+                        arcEngaged = false
+                        updateProgress()
                         return@setOnTouchListener true
                     }
                 }
             }
-            if (arcSeeking) true else detector.onTouchEvent(event)
+            detector.onTouchEvent(event)
         }
     }
 
-    /** 円の縁の角度 (真上=0、時計回り) を再生位置の割合に変換してシーク。 */
-    private fun seekByAngle(dx: Float, dy: Float) {
-        val p = player ?: return
-        if (!prepared || p.duration <= 0) return
+    /** 円の縁の角度 (真上=0、時計回り) を0..1の割合に変換する。 */
+    private fun angleFraction(dx: Float, dy: Float): Float {
         var fraction = (atan2(dx.toDouble(), -dy.toDouble()) / (2 * Math.PI)).toFloat()
         if (fraction < 0) fraction += 1f
-        p.seekTo((fraction * p.duration).toLong())
-        lastProgressAtMs = SystemClock.elapsedRealtime()
-        arcView.fraction = fraction
-        updateTimeLabel()
+        return fraction
     }
 
-    private fun loadDetail(manual: Boolean = false, resumeMs: Long = 0L) {
+    /** アークドラッグ中のプレビュー (まだシークしない)。 */
+    private fun previewArcSeek(fraction: Float) {
+        val p = player ?: return
+        if (p.duration <= 0) return
+        arcView.fraction = fraction
+        val targetMs = (fraction * p.duration).toLong()
+        timeLabel.text = "⏩ ${formatDuration(targetMs / 1000)} / " +
+            formatDuration(p.duration / 1000)
+        setOverlayVisible(true)
+    }
+
+    /** 指を離した時点で1回だけシークし、診断ログに残す。 */
+    private fun commitArcSeek(fraction: Float, fromMs: Long) {
+        val p = player ?: return
+        if (!prepared || p.duration <= 0) return
+        val targetMs = (fraction * p.duration).toLong()
+        p.seekTo(targetMs)
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+        arcView.fraction = fraction
+        DiagLog.log("player", "アークシーク ${fromMs}ms -> ${targetMs}ms")
+        updateTimeLabel()
+        showOverlayTemporarily()
+    }
+
+    private fun loadDetail(
+        manual: Boolean = false,
+        resumeMs: Long = 0L,
+        forceRefresh: Boolean = false,
+    ) {
         if (manual) recoveryAttempts = 0
+        loadStartedAtMs = SystemClock.elapsedRealtime()
+        timingLogged = false
         loadingLabel.text = if (recoveryAttempts > 0) {
             "再接続中… (${recoveryAttempts}/2)"
         } else "読み込み中…"
@@ -459,20 +605,22 @@ class PlayerActivity : Activity() {
             return
         }
         DiagLog.log("player", "動画情報取得開始 manual=$manual resume=${resumeMs}ms")
-        YouTubeRepository.video(videoUrl, quality) { result, error ->
+        // 手動再試行・画質切替・403復旧ではキャッシュを使わず取り直す
+        YouTubeRepository.video(
+            videoUrl, quality, forceRefresh = forceRefresh || manual
+        ) { result, error ->
             if (isFinishing || isDestroyed) return@video
             if (error != null || result == null) {
                 showError(error?.summary ?: "動画情報の取得に失敗しました", "動画情報取得: $videoUrl", error?.detail)
                 return@video
             }
+            infoDoneAtMs = SystemClock.elapsedRealtime()
             detail = result
-            relatedItems = result.related
+            // 関連動画は再生開始後に後から取る (開始を待たせない)
+            relatedItems = emptyList()
             relatedIndex = -1
+            relatedLoaded = false
             audioOnlyMode = result.playbackKind == PlaybackKind.AUDIO_ONLY
-            DiagLog.log(
-                "player",
-                "関連動画 ${relatedItems.size}件 audioOnly=$audioOnlyMode 画質設定=${quality.label}"
-            )
             applyAudioOnlyUi(result)
             saveHistoryNow(resumeMs)
             titleLabel.text = result.title
@@ -481,13 +629,25 @@ class PlayerActivity : Activity() {
             ThumbLoader.load(result.thumbnailUrl) { bitmap: Bitmap? ->
                 if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
             }
-            if (surfaceReady) {
+            if (surfaceReady || audioOnlyMode) {
                 startPlayback(result, resumeMs, "情報取得後")
             } else {
                 pendingDetail = result
                 pendingResumeMs = resumeMs
                 DiagLog.log("player", "surface待ちのため再生保留")
             }
+            fetchRelatedAsync()
+        }
+    }
+
+    /** 関連動画を再生開始の後ろで取得する。フリックは取得完了後に有効になる。 */
+    private fun fetchRelatedAsync() {
+        val targetUrl = videoUrl
+        YouTubeRepository.related(targetUrl) { items ->
+            if (isFinishing || isDestroyed || videoUrl != targetUrl) return@related
+            relatedItems = items
+            relatedIndex = -1
+            relatedLoaded = true
         }
     }
 
@@ -506,21 +666,21 @@ class PlayerActivity : Activity() {
         val now = SystemClock.elapsedRealtime()
         lastProgressAtMs = now
         lastBufferedProgressAtMs = now
+        playbackStartedAtMs = SystemClock.elapsedRealtime()
         DiagLog.log(
             "player",
-            "再生開始 ($reason) 方式=${videoDetail.playbackKind} 画質=${videoDetail.streamLabel}" +
-                " host=${DiagLog.hostOf(videoDetail.streamUrl)}" +
+            "再生開始 ($reason) ${videoDetail.streamLabel}" +
                 " itag=${videoDetail.streamItag ?: "不明"}" +
+                (videoDetail.audioItag?.let { "+$it" } ?: "") +
                 " client=${YouTubeRepository.safeQueryParam(videoDetail.streamUrl, "c") ?: "不明"}" +
                 " ua=${YouTubeRepository.userAgentForStreamUrl(videoDetail.streamUrl).second}" +
-                (videoDetail.audioUrl?.let {
-                    " audioHost=${DiagLog.hostOf(it)}" +
-                        " audioItag=${videoDetail.audioItag ?: "不明"}" +
-                        " audioClient=${YouTubeRepository.safeQueryParam(it, "c") ?: "不明"}" +
-                        " audioUa=${YouTubeRepository.userAgentForStreamUrl(it).second}"
-                } ?: "") +
                 " resume=${resumeMs}ms"
         )
+        // 画面OFF継続用サービスは、前面にいる今のうちに開始しておく
+        // (画面OFF後に開始しようとするとOSに止められることがあるため)
+        if (audioOnlyMode || Store.backgroundAudio(this)) {
+            AudioService.start(this, videoDetail.title)
+        }
         try {
             val exoPlayer = buildPlayer()
             player = exoPlayer
@@ -641,6 +801,18 @@ class PlayerActivity : Activity() {
                     if (firstReady) {
                         detail?.let { fitSurface(it.width, it.height) }
                         flashIcon("▶")
+                        if (!timingLogged) {
+                            timingLogged = true
+                            val nowMs = SystemClock.elapsedRealtime()
+                            val tapBase = if (tapAtMs > 0) tapAtMs else loadStartedAtMs
+                            DiagLog.log(
+                                "player",
+                                "開始時間 タップ->情報取得完了=${infoDoneAtMs - tapBase}ms" +
+                                    " 情報取得->再生開始=${playbackStartedAtMs - infoDoneAtMs}ms" +
+                                    " 再生開始->READY=${nowMs - playbackStartedAtMs}ms" +
+                                    " 合計=${nowMs - tapBase}ms"
+                            )
+                        }
                     }
                     updateProgress()
                 }
@@ -652,6 +824,8 @@ class PlayerActivity : Activity() {
                     if (PlayQueue.hasNext()) {
                         DiagLog.log("queue", "連続再生で次へ index=${PlayQueue.index + 1}")
                         navigateNext("連続再生")
+                    } else {
+                        AudioService.stop(this@PlayerActivity)
                     }
                     flashIcon("⏹")
                     updateProgress()
@@ -667,12 +841,6 @@ class PlayerActivity : Activity() {
             }
         }
 
-        override fun onIsLoadingChanged(isLoading: Boolean) {
-            DiagLog.log(
-                "player",
-                "isLoading=$isLoading buffered=${bufferedPositionMs}ms buffering=$bufferingPercent%"
-            )
-        }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             DiagLog.log(
@@ -797,8 +965,10 @@ class PlayerActivity : Activity() {
         if (!forceRefetch && recoveryAttempts == 1 && currentDetail != null && surfaceReady) {
             startPlayback(currentDetail, resumeMs, "復旧1: 同じストリームで作り直し")
         } else {
-            // URL期限切れ等を想定して取り直す (surfaceが無い場合もこちら)
-            loadDetail(manual = false, resumeMs = resumeMs)
+            // URL期限切れ等を想定して取り直す (surfaceが無い場合もこちら)。
+            // 古いキャッシュURLを使わないよう無効化してから再取得する。
+            YouTubeRepository.invalidateCache(videoUrl)
+            loadDetail(manual = false, resumeMs = resumeMs, forceRefresh = true)
         }
     }
 
@@ -863,6 +1033,7 @@ class PlayerActivity : Activity() {
             if (p.isPlaying || p.playWhenReady) {
                 p.pause()
                 userPaused = true
+                AudioService.stop(this)
                 DiagLog.log("player", "一時停止 pos=${p.currentPosition}ms")
                 flashIcon("⏸")
             } else {
@@ -872,6 +1043,9 @@ class PlayerActivity : Activity() {
                 }
                 p.play()
                 userPaused = false
+                if (audioOnlyMode || Store.backgroundAudio(this)) {
+                    detail?.let { AudioService.start(this, it.title) }
+                }
                 lastProgressAtMs = SystemClock.elapsedRealtime()
                 DiagLog.log("player", "再生再開 pos=${p.currentPosition}ms")
                 flashIcon("▶")
@@ -964,6 +1138,7 @@ class PlayerActivity : Activity() {
 
     private fun showError(text: String, operation: String = "再生", detail: String? = null) {
         DiagLog.log("player", "エラー表示: $text")
+        AudioService.stop(this)
         loadingView.visibility = View.GONE
         showBuffering(false)
         errorLabel.text = text
@@ -1024,7 +1199,9 @@ class PlayerActivity : Activity() {
             surfaceView.visibility = View.VISIBLE
             backgroundThumb.alpha = 0.35f
             titleLabel.textSize = 15f
-            AudioService.stop(this)
+            // 動画モードでも画面OFF継続がONならサービスは維持する (0.5.1統合)。
+            // OFFの場合だけ止める。
+            if (!Store.backgroundAudio(this)) AudioService.stop(this)
         }
     }
 
@@ -1056,8 +1233,15 @@ class PlayerActivity : Activity() {
             return
         }
         if (relatedItems.isEmpty()) {
-            DiagLog.log("player", "次へ ($reason) だが関連動画が無い")
-            Toast.makeText(this, "関連動画がありません", Toast.LENGTH_SHORT).show()
+            DiagLog.log(
+                "player",
+                "次へ ($reason) だが関連動画が" + if (relatedLoaded) "無い" else "読み込み中"
+            )
+            Toast.makeText(
+                this,
+                if (relatedLoaded) "関連動画がありません" else "関連動画を読み込み中…",
+                Toast.LENGTH_SHORT,
+            ).show()
             flashIcon("🚫")
             return
         }
@@ -1099,6 +1283,7 @@ class PlayerActivity : Activity() {
         }
         recoveryAttempts = 0
         completed = false
+        tapAtMs = SystemClock.elapsedRealtime()
         showOverlayTemporarily()
         DiagLog.log("player", "動画切替 ($reason) host=${DiagLog.hostOf(item.url)}")
         loadDetail(resumeMs = 0L)
@@ -1138,17 +1323,30 @@ class PlayerActivity : Activity() {
         wasPlayingBeforePause = prepared && runCatching { p?.isPlaying == true }.getOrDefault(false)
         DiagLog.log(
             "player",
-            "onPause pos=${lastKnownPositionMs}ms wasPlaying=$wasPlayingBeforePause"
+            "onPause pos=${lastKnownPositionMs}ms wasPlaying=$wasPlayingBeforePause" +
+                " finishing=$isFinishing"
         )
         saveHistoryNow(lastKnownPositionMs)
-        if (audioOnlyMode && wasPlayingBeforePause && !userPaused) {
-            // Musicモードは画面OFF/裏でも継続 (フォアグラウンドサービスで生存保証)
-            DiagLog.log("music", "裏でも再生継続 pos=${lastKnownPositionMs}ms")
+        // 画面OFF/フリップ閉じ/裏へ回っても、設定ONなら音声だけ継続する (0.5.1)。
+        // 動画モードでも同じ。映像面はsurface破棄で外れ、音声だけが流れる。
+        val keepAudio = wasPlayingBeforePause && !userPaused && !isFinishing &&
+            (audioOnlyMode || Store.backgroundAudio(this))
+        if (keepAudio) {
+            backgroundPlaying = true
+            DiagLog.log(
+                "music",
+                "画面OFF/裏でも音声継続 pos=${lastKnownPositionMs}ms audioOnly=$audioOnlyMode"
+            )
             detail?.let { AudioService.start(this, it.title) }
-        } else if (wasPlayingBeforePause) {
-            runCatching { p?.pause() }
+            // 停滞検知と履歴保存のため進捗tickerは回し続ける
+        } else {
+            backgroundPlaying = false
+            if (wasPlayingBeforePause) {
+                runCatching { p?.pause() }
+                AudioService.stop(this)
+            }
+            handler.removeCallbacks(progressTicker)
         }
-        handler.removeCallbacks(progressTicker)
         super.onPause()
     }
 
@@ -1156,8 +1354,20 @@ class PlayerActivity : Activity() {
         super.onResume()
         CrashLog.currentScreen = "プレイヤー画面"
         Ui.fullscreen(this)
+        Ui.forceRoundWindow(this)
         DiagLog.log("player", "onResume ${DiagLog.displayInfo(this)}")
-        if (wasPlayingBeforePause && prepared) {
+        if (backgroundPlaying) {
+            // 音声継続から復帰: 映像面を付け直してそのまま再生を続ける
+            backgroundPlaying = false
+            DiagLog.log("music", "復帰: 映像を再接続 pos=${lastKnownPositionMs}ms")
+            if (surfaceReady && !audioOnlyMode) {
+                runCatching { player?.setVideoSurfaceView(surfaceView) }
+            }
+            if (prepared && !userPaused) runCatching { player?.play() }
+            lastProgressAtMs = SystemClock.elapsedRealtime()
+            handler.removeCallbacks(progressTicker)
+            handler.post(progressTicker)
+        } else if (wasPlayingBeforePause && prepared) {
             runCatching { player?.play() }
             lastProgressAtMs = SystemClock.elapsedRealtime()
             handler.removeCallbacks(progressTicker)
@@ -1173,7 +1383,13 @@ class PlayerActivity : Activity() {
         if (AudioService.onStopRequest != null) AudioService.onStopRequest = null
         handler.removeCallbacks(progressTicker)
         releasePlayer()
+        if (activeRef?.get() === this) activeRef = null
         super.onDestroy()
+        // 二重生成防止: 既存プレイヤーの終了を待っていた起動があればここで実行
+        pendingAfterDestroy?.let {
+            pendingAfterDestroy = null
+            runCatching { it() }
+        }
     }
 
     private fun releasePlayer() {

@@ -100,6 +100,7 @@ class RoundActivity : Activity() {
         super.onResume()
         CrashLog.currentScreen = "丸画面"
         Ui.fullscreen(this)
+        Ui.forceRoundWindow(this)
         DiagLog.log("round", "RoundActivity onResume ${DiagLog.displayInfo(this)}")
     }
 
@@ -303,24 +304,32 @@ class RoundActivity : Activity() {
         container.removeAllViews()
         val carouselView = CarouselView(this, items) { item ->
             PlayQueue.set(queueName, items, items.indexOf(item).coerceAtLeast(0))
+            val tapMs = android.os.SystemClock.elapsedRealtime()
             val intent = Intent(this, PlayerActivity::class.java).apply {
                 putExtra(PlayerActivity.EXTRA_URL, item.url)
                 putExtra(PlayerActivity.EXTRA_TITLE, item.title)
                 putExtra(PlayerActivity.EXTRA_THUMBNAIL, item.thumbnailUrl)
                 putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeFor(item))
+                putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             }
             val onRound = runCatching { display?.displayId }.getOrNull() ==
                 RoundLaunch.ROUND_DISPLAY_ID
             DiagLog.log("round", "カルーセルから再生 onRound=$onRound")
-            if (onRound) {
-                runCatching { startActivity(intent, RoundLaunch.options().toBundle()) }
-                    .onFailure {
-                        DiagLog.log("round", "プレイヤー丸画面起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+            // 既存プレイヤー (別display含む) を終了させてから開く。
+            // 残したまま開くとbounds崩れ・二重取得の原因になった (0.5実機)。
+            PlayerActivity.finishExistingThen {
+                runCatching {
+                    if (onRound) {
+                        runCatching { startActivity(intent, RoundLaunch.options().toBundle()) }
+                            .onFailure {
+                                DiagLog.log("round", "プレイヤー丸画面起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+                                startActivity(intent)
+                            }
+                    } else {
                         startActivity(intent)
                     }
-            } else {
-                startActivity(intent)
+                }
             }
         }
         carousel = carouselView

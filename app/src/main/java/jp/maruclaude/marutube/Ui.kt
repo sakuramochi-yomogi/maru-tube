@@ -67,7 +67,12 @@ object Ui {
     /**
      * ウィンドウ属性の準備 (setContentView前でも安全なものだけ)。
      * 上部の暗い帯 (表示バーの名残) 対策: バーを透明にし、コントラスト用の
-     * 暗幕 (scrim) を無効化し、ディスプレイカットアウト領域まで描画する。
+     * 暗幕 (scrim) を無効化する。
+     *
+     * 0.5ではここで layoutInDisplayCutoutMode=SHORT_EDGES と
+     * setDecorFitsSystemWindows(false) も指定していたが、丸画面プレイヤーの
+     * boundsが466x466でなく552x1188になる不具合が出たため、レイアウトに
+     * 影響する指定は0.5.1で外した (暗い帯対策の本体はscrim無効化)。
      */
     fun prepareWindow(activity: Activity) {
         runCatching {
@@ -78,12 +83,26 @@ object Ui {
                 window.isStatusBarContrastEnforced = false
                 window.isNavigationBarContrastEnforced = false
             }
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    android.view.WindowManager.LayoutParams
-                        .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    /**
+     * 丸画面 (displayId=2) ではウィンドウを466x466に明示する (0.5.1)。
+     * 別displayで開いていたタスクを引きずるとboundsが崩れることがあるため、
+     * onCreate/onResume/構成変更のたびに寄せ直す。メイン画面では何もしない。
+     */
+    fun forceRoundWindow(activity: Activity) {
+        runCatching {
+            val displayId = activity.display?.displayId ?: return
+            if (displayId != RoundLaunch.ROUND_DISPLAY_ID) return
+            val window = activity.window
+            val attrs = window.attributes
+            if (attrs.width != RoundLaunch.ROUND_PX || attrs.height != RoundLaunch.ROUND_PX) {
+                attrs.width = RoundLaunch.ROUND_PX
+                attrs.height = RoundLaunch.ROUND_PX
+                window.attributes = attrs
+                DiagLog.log("round", "ウィンドウを466x466に明示 ${DiagLog.displayInfo(activity)}")
             }
-            window.setDecorFitsSystemWindows(false)
         }
     }
 
@@ -106,10 +125,7 @@ object Ui {
             @Suppress("DEPRECATION")
             activity.window.decorView.systemUiVisibility =
                 View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         }
     }
 

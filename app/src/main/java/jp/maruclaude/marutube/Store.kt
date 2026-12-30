@@ -37,6 +37,7 @@ object Store {
     private const val PREFS = "marutube"
     private const val KEY_QUALITY = "quality"
     private const val KEY_FILL = "fill_mode"
+    private const val KEY_BG_AUDIO = "background_audio"
     private const val KEY_HISTORY = "history"
     private const val KEY_PLAYLISTS = "playlists"
     private const val HISTORY_MAX = 50
@@ -60,6 +61,18 @@ object Store {
     fun setFillMode(context: Context, fill: Boolean) {
         prefs(context).edit().putBoolean(KEY_FILL, fill).apply()
         DiagLog.log("store", "表示モード=${if (fill) "フィル(全画面)" else "フィット"}")
+    }
+
+    /**
+     * 画面OFF/フリップ閉じでも音声再生を継続するか (0.5.1、既定ON)。
+     * 動画モードでも音だけ続ける。電池消費は増える (README参照)。
+     */
+    fun backgroundAudio(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BG_AUDIO, true)
+
+    fun setBackgroundAudio(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_BG_AUDIO, enabled).apply()
+        DiagLog.log("store", "画面OFF音声継続=${if (enabled) "ON" else "OFF"}")
     }
 
     // ---- 履歴 ----
