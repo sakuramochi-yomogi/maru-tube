@@ -45,7 +45,12 @@
 ### 検証
 - ローカルビルド成功、apksigner verify OK、badging versionCode 8 / 0.5.1、
   APK内リソース含有確認。APK 5,656,681 bytes、sha256 `2bc39843d68338a437675b51c4ca555535770bcafbfb7fe666aab1a5a5ac28e9`。
-- GitHub Actionsエミュレータテスト __CI__。
+- GitHub Actionsエミュレータテスト成功 (run 52777968543、commit 86e5871):
+  0.5.1 UI存在 (画面OFFでも音声継続含む)、履歴画面、丸画面フォールバック、
+  検索、プレイヤー到達、FATALなし。再生自体はbot判定
+  (SignInConfirmNotBotException) で動画情報取得前に止まりエラー表示確認まで。
+  初回run 52777068394はPixel LauncherのANRでアプリが前面に来ず失敗し、
+  CIに起動時ANR回避リトライを追加して成功した。
 
 ## 0.5 (2026-12-30) 全部入り: UI作り込み+関連/履歴/画質/Music/再生リスト
 
