@@ -46,6 +46,16 @@
   (丸画面のフィル表示とは別物)。出入りを診断ログに記録。
 - versionName 0.5.2 / versionCode 9。同じapplicationId・同じ署名鍵。
 
+### 検証
+- ローカルビルド成功、apksigner verify OK、badging versionCode 9 / 0.5.2、
+  APK内リソース含有確認。APK 5,660,777 bytes、
+  sha256 `e34afa376b2ad19f97f994f6e2d373a7712401fdf3a0864f9f82e81bfda38f60`。
+  依存はfetch-deps.shでsha256照合済み (29件OK)。
+- GitHub Actionsエミュレータテスト成功 (run 52781532220、commit b601fad):
+  起動、丸画面フォールバック、履歴、検索、プレイヤー到達、FATALなし。
+  通知許可なしログが1回だけ出ることも確認。再生・関連動画・音楽のみ検索の
+  実効はbot判定のためCIでは未確認で、実機確認待ち。
+
 ## 0.5.1 (2026-12-30) 0.5実機不具合の修正
 
 ### 実機0.5の結果 (2026-12-30)
