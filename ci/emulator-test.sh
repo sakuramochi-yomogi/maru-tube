@@ -167,6 +167,26 @@ if [ -n "$HIST_POS" ]; then
   grep -o 'text="履歴[^"]*"' artifacts/01d-history.xml | head -3 || true
 fi
 
+# 再生リスト画面を開いてシャッフル/リピート切替の表示を確認 (0.6.1)
+LIST_POS=$(center_of artifacts/01-launch.xml "再生リスト")
+if [ -n "$LIST_POS" ]; then
+  adb shell input tap $LIST_POS
+  sleep 3
+  dump_ui "01f-playlists.xml"
+  shot "01f-playlists.png"
+  for label in "シャッフル" "リピート"; do
+    if grep -q "$label" artifacts/01f-playlists.xml; then
+      echo "playlist mode UI present: $label"
+    else
+      echo "::error::playlist mode UI missing: $label"
+      UI05_OK=0
+    fi
+  done
+else
+  echo "::error::playlist button not found"
+  UI05_OK=0
+fi
+
 ROUND_OUTCOME="not-tried"
 POS=$(center_of artifacts/01-launch.xml "● 丸画面で開く")
 if [ -z "$POS" ]; then

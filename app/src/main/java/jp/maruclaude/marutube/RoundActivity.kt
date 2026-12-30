@@ -286,6 +286,41 @@ class RoundActivity : Activity() {
         column.addView(Ui.label(this, "再生リスト", 18f, bold = true).apply {
             gravity = Gravity.CENTER
         })
+        // シャッフル/リピート切替 (0.6.1)。設定はメイン画面・プレイヤーと共通。
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+        }
+        val shuffleButton = Ui.button(this, "")
+        val repeatButton = Ui.button(this, "")
+        fun refreshModeButtons() {
+            shuffleButton.text = "🔀 " + if (Store.shuffle(this@RoundActivity)) "ON" else "OFF"
+            repeatButton.text = "🔁 ${Store.repeatMode(this@RoundActivity).label}"
+        }
+        shuffleButton.setOnClickListener {
+            val next = !Store.shuffle(this@RoundActivity)
+            Store.setShuffle(this@RoundActivity, next)
+            PlayQueue.resetShuffleHistory()
+            DiagLog.log("round", "シャッフル切替 -> ${if (next) "ON" else "OFF"} (再生リスト選択)")
+            refreshModeButtons()
+        }
+        repeatButton.setOnClickListener {
+            val next = Store.repeatMode(this@RoundActivity).next()
+            Store.setRepeatMode(this@RoundActivity, next)
+            DiagLog.log("round", "リピート切替 -> ${next.label} (再生リスト選択)")
+            refreshModeButtons()
+        }
+        refreshModeButtons()
+        modeRow.addView(shuffleButton.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        })
+        modeRow.addView(repeatButton.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        column.addView(modeRow)
         if (lists.isEmpty()) {
             column.addView(Ui.label(
                 this, "リストはまだありません。メイン画面で作ってください", 13f, Ui.MUTED

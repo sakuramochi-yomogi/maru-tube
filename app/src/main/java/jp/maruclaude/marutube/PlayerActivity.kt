@@ -203,8 +203,18 @@ class PlayerActivity : Activity() {
     private var seekBar: SeekBar? = null
     private var seekDragging = false
     private var transferButton: android.widget.Button? = null
+    private var shuffleButton: android.widget.Button? = null
+    private var repeatButton: android.widget.Button? = null
+    private var backButton: android.widget.Button? = null
+    private var addListButton: android.widget.Button? = null
+    private var diagLineView: TextView? = null
+    /** メニュー (コントロール) が表示中か (0.6.1 YouTube式タップ判定用)。 */
+    private var overlayVisible = true
     private lateinit var volumeKeys: VolumeLongPress
-    private val hideOverlayRunnable = Runnable { setOverlayVisible(false) }
+    private val hideOverlayRunnable = Runnable {
+        // 一時停止中・終了時はメニューを出し続ける (0.6.1)
+        if (player?.isPlaying == true && !userPaused) setOverlayVisible(false)
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val progressTicker = object : Runnable {
@@ -280,6 +290,8 @@ class PlayerActivity : Activity() {
             )
             refreshTransferButton()
             refreshFullscreenButton()
+            refreshShuffleRepeatButtons()
+            applyBottomMargins()
             showOverlayTemporarily()
             return
         }
@@ -302,6 +314,7 @@ class PlayerActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         Ui.forceRoundWindow(this)
         refreshFullscreenButton()
+        container.post { applyBottomMargins() }
         DiagLog.log(
             "player",
             "構成変更 ${DiagLog.displayInfo(this)}" + if (fullscreenMode) " 全画面中" else ""
@@ -413,7 +426,7 @@ class PlayerActivity : Activity() {
         overlay.addView(timeLabel, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply { setMargins(margin, 0, margin, margin + Ui.dp(this@PlayerActivity, 30f)) })
+        ))
 
         bufferingLabel = Ui.label(this, "", 13f, Ui.ACCENT, bold = true).apply {
             gravity = Gravity.CENTER
@@ -423,15 +436,16 @@ class PlayerActivity : Activity() {
         overlay.addView(bufferingLabel, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
-        ).apply { setMargins(margin, 0, margin, margin + Ui.dp(this@PlayerActivity, 58f)) })
+        ))
 
         // 小さな診断行 (タップで診断報告コピー)
-        overlay.addView(Ui.diagLine(this), FrameLayout.LayoutParams(
+        diagLineView = Ui.diagLine(this)
+        overlay.addView(diagLineView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
-        ).apply { setMargins(margin, 0, margin, Ui.dp(this@PlayerActivity, 4f)) })
+        ))
 
-        val backButton = Ui.button(this, "⌂ 戻る").apply {
+        backButton = Ui.button(this, "⌂ 戻る").apply {
             setOnClickListener {
                 if (fullscreenMode) setFullscreenMode(false, "戻るボタン") else finish()
             }
@@ -439,7 +453,7 @@ class PlayerActivity : Activity() {
         overlay.addView(backButton, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply { setMargins(0, 0, 0, margin) })
+        ))
 
         qualityButton = Ui.button(this, "画質: ${quality.label}").apply {
             setOnClickListener { cycleQuality() }
@@ -447,15 +461,15 @@ class PlayerActivity : Activity() {
         overlay.addView(qualityButton, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
             Gravity.BOTTOM or Gravity.START,
-        ).apply { setMargins(margin, 0, 0, margin) })
+        ))
 
-        val addListButton = Ui.button(this, "＋リスト").apply {
+        addListButton = Ui.button(this, "＋リスト").apply {
             setOnClickListener { showAddToPlaylistDialog() }
         }
         overlay.addView(addListButton, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
             Gravity.BOTTOM or Gravity.END,
-        ).apply { setMargins(0, 0, margin, margin) })
+        ))
 
         // 音声のみ⇔動画の一発切替 (0.5.2)。画質ボタンの循環連打は不要。
         audioToggleButton = Ui.button(this, "").apply {
@@ -464,8 +478,25 @@ class PlayerActivity : Activity() {
         overlay.addView(audioToggleButton, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
             Gravity.BOTTOM or Gravity.START,
-        ).apply { setMargins(margin, 0, 0, margin + Ui.dp(this@PlayerActivity, 52f)) })
+        ))
         refreshAudioToggleButton()
+
+        // シャッフル/リピート切替 (0.6.1)。音声のみボタンと同じ段に並べる。
+        shuffleButton = Ui.button(this, "").apply {
+            setOnClickListener { toggleShuffle() }
+        }
+        overlay.addView(shuffleButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ))
+        repeatButton = Ui.button(this, "").apply {
+            setOnClickListener { toggleRepeat() }
+        }
+        overlay.addView(repeatButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.BOTTOM or Gravity.END,
+        ))
+        refreshShuffleRepeatButtons()
 
         // メイン画面の全画面 (横向き没入、0.5.2)。丸画面では出さない。
         fullscreenButton = Ui.button(this, "⛶ 全画面").apply {
@@ -524,13 +555,7 @@ class PlayerActivity : Activity() {
         overlay.addView(seekBar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply {
-            setMargins(
-                Ui.dp(this@PlayerActivity, 24f), 0,
-                Ui.dp(this@PlayerActivity, 24f),
-                margin + Ui.dp(this@PlayerActivity, 56f),
-            )
-        })
+        ))
 
         container.addView(
             overlay,
@@ -599,6 +624,7 @@ class PlayerActivity : Activity() {
             ),
         )
 
+        applyBottomMargins()
         installGestures()
         return container
     }
@@ -608,8 +634,7 @@ class PlayerActivity : Activity() {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                showOverlayTemporarily()
-                togglePlayPause()
+                handleSingleTap()
                 return true
             }
 
@@ -702,8 +727,7 @@ class PlayerActivity : Activity() {
                             commitArcSeek(arcTargetFraction, arcFromMs)
                         } else {
                             // 縁への単なるタップ: シークせず通常タップとして扱う
-                            showOverlayTemporarily()
-                            togglePlayPause()
+                            handleSingleTap()
                         }
                         return@setOnTouchListener true
                     }
@@ -1035,13 +1059,15 @@ class PlayerActivity : Activity() {
                     showBuffering(false)
                     DiagLog.log("player", "再生完了 pos=${lastKnownPositionMs}ms")
                     saveHistoryNow(lastKnownPositionMs)
-                    if (PlayQueue.hasNext()) {
-                        DiagLog.log("queue", "連続再生で次へ index=${PlayQueue.index + 1}")
-                        navigateNext("連続再生")
+                    if (PlayQueue.items.isNotEmpty()) {
+                        // シャッフル/リピート込みで次曲を選ぶ (0.6.1)。
+                        // 選べなければ navigateNext 内で停止処理をする。
+                        navigateNext("連続再生", autoAdvance = true)
                     } else {
                         AudioService.stop(this@PlayerActivity)
+                        flashIcon("⏹")
+                        showOverlayTemporarily()
                     }
-                    flashIcon("⏹")
                     updateProgress()
                 }
             }
@@ -1377,16 +1403,119 @@ class PlayerActivity : Activity() {
     // ---- 0.5: 表示切替・画質・ナビゲーション・Music ----
 
     private fun setOverlayVisible(visible: Boolean) {
+        overlayVisible = visible
         overlay.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
-    /** 操作時に情報帯を表示し、再生中は4秒で自動的に隠す。 */
+    /** 操作時にメニューを表示し、再生中は4秒で自動的に隠す。一時停止中は出し続ける。 */
     private fun showOverlayTemporarily() {
         setOverlayVisible(true)
         handler.removeCallbacks(hideOverlayRunnable)
-        if (player?.isPlaying == true) {
+        if (player?.isPlaying == true && !userPaused) {
             handler.postDelayed(hideOverlayRunnable, 4_000)
         }
+    }
+
+    /**
+     * YouTube式タップ (0.6.1): メニュー非表示中のタップはメニュー表示のみで
+     * 止めない。メニュー表示中のタップで一時停止/再生を切り替える。
+     */
+    private fun handleSingleTap() {
+        if (!overlayVisible) {
+            DiagLog.log("player", "タップ: メニュー表示のみ (再生継続)")
+            showOverlayTemporarily()
+            return
+        }
+        togglePlayPause()
+        // 一時停止したらメニューは出し続け、再生したら自動で隠す
+        showOverlayTemporarily()
+    }
+
+    /**
+     * 下部メニュー群の余白 (0.6.1)。丸画面では動画に被らないよう
+     * 下部クラスタ全体を少し下げ、段の間隔も詰める。上部は現状維持。
+     * 円の縁で切れない範囲に留めるため、下げ幅は14dpまで。
+     * 画面移行でdisplayが変わっても寄せ直せるよう、表示のたびに呼ぶ。
+     */
+    private fun applyBottomMargins() {
+        if (!::container.isInitialized) return
+        val width = container.width.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        val margin = (width * 0.13f).toInt()
+        val round = isRoundDisplay()
+        val base = if (round) {
+            (margin - Ui.dp(this, 14f)).coerceAtLeast(Ui.dp(this, 10f))
+        } else {
+            margin
+        }
+        fun setBottom(view: View?, left: Int, right: Int, bottom: Int) {
+            val params = view?.layoutParams as? FrameLayout.LayoutParams ?: return
+            params.setMargins(left, 0, right, bottom)
+            view.layoutParams = params
+        }
+        val rowGap = Ui.dp(this, if (round) 44f else 52f)
+        // 1段目: 画質 / 戻る / ＋リスト
+        setBottom(qualityButton, margin, 0, base)
+        setBottom(backButton, 0, 0, base)
+        setBottom(addListButton, 0, margin, base)
+        // 2段目: 音声のみ / シャッフル / リピート
+        setBottom(audioToggleButton, margin, 0, base + rowGap)
+        setBottom(shuffleButton, 0, 0, base + rowGap)
+        setBottom(repeatButton, 0, margin, base + rowGap)
+        // 時間表示は1段目と2段目の間、読み込み表示はその上
+        setBottom(timeLabel, margin, margin, base + Ui.dp(this, if (round) 26f else 30f))
+        setBottom(bufferingLabel, margin, margin, base + Ui.dp(this, if (round) 66f else 58f))
+        setBottom(diagLineView, margin, margin, Ui.dp(this, 4f))
+        // メイン全画面の直線バーは2段目の上に置く (ボタンと被らない)
+        setBottom(
+            seekBar,
+            Ui.dp(this, 24f), Ui.dp(this, 24f),
+            base + Ui.dp(this, 100f),
+        )
+        // 丸画面ではメニューボタンを少し透かして、動画の被りを軽くする
+        val alpha = if (round) 0.9f else 1f
+        listOf(
+            qualityButton, backButton, addListButton,
+            audioToggleButton, shuffleButton, repeatButton,
+        ).forEach { it?.alpha = alpha }
+    }
+
+    private fun refreshShuffleRepeatButtons() {
+        shuffleButton?.text = "🔀 " + if (Store.shuffle(this)) "ON" else "OFF"
+        repeatButton?.text = "🔁 ${Store.repeatMode(this).label}"
+    }
+
+    /** シャッフル切替 (0.6.1)。状態は保持し、履歴は捨てる。 */
+    private fun toggleShuffle() {
+        val next = !Store.shuffle(this)
+        Store.setShuffle(this, next)
+        PlayQueue.resetShuffleHistory()
+        refreshShuffleRepeatButtons()
+        DiagLog.log(
+            "queue",
+            "シャッフル切替 -> ${if (next) "ON" else "OFF"}" +
+                " キュー=${PlayQueue.name} index=${PlayQueue.index}/${PlayQueue.items.size}"
+        )
+        Toast.makeText(
+            this,
+            if (next) "シャッフル再生ON" else "順番再生に戻しました",
+            Toast.LENGTH_SHORT,
+        ).show()
+        showOverlayTemporarily()
+    }
+
+    /** リピート切替 (0.6.1): OFF→全曲→1曲。状態は保持する。 */
+    private fun toggleRepeat() {
+        val next = Store.repeatMode(this).next()
+        Store.setRepeatMode(this, next)
+        refreshShuffleRepeatButtons()
+        DiagLog.log(
+            "queue",
+            "リピート切替 -> ${next.label}" +
+                " キュー=${PlayQueue.name} index=${PlayQueue.index}/${PlayQueue.items.size}"
+        )
+        Toast.makeText(this, "リピート: ${next.label}", Toast.LENGTH_SHORT).show()
+        showOverlayTemporarily()
     }
 
     private fun toggleFillMode(reason: String) {
@@ -1525,13 +1654,41 @@ class PlayerActivity : Activity() {
         Store.saveHistory(this, currentItem(), positionMs, durationMs)
     }
 
-    /** 次へ: キュー優先、無ければ関連動画。 */
-    private fun navigateNext(reason: String) {
-        val queueNext = PlayQueue.next()
-        if (queueNext != null) {
-            PlayQueue.index++
-            DiagLog.log("queue", "次へ ($reason) index=${PlayQueue.index}/${PlayQueue.items.size}")
-            switchTo(queueNext, reason)
+    /**
+     * 次へ: キュー優先 (シャッフル/リピート込み、0.6.1)、無ければ関連動画。
+     * autoAdvance=true は曲の終了時で、リピート1曲が効く。
+     * キューが尽きた自動遷移では関連へ行かず停止する。
+     */
+    private fun navigateNext(reason: String, autoAdvance: Boolean = false) {
+        val shuffle = Store.shuffle(this)
+        val repeat = Store.repeatMode(this)
+        val advance = PlayQueue.peekNext(shuffle, repeat, autoAdvance)
+        if (advance != null) {
+            DiagLog.log(
+                "queue",
+                "次へ ($reason) 選択=${advance.reason}" +
+                    " index=${PlayQueue.index}->${advance.newIndex}/${PlayQueue.items.size}" +
+                    " シャッフル=${if (shuffle) "ON" else "OFF"} リピート=${repeat.label}"
+            )
+            if (advance.newIndex == PlayQueue.index) {
+                // リピート1曲など、同じ曲を最初から
+                replayCurrent(advance.reason)
+                return
+            }
+            PlayQueue.commitNext(advance, shuffle)
+            switchTo(advance.item, reason)
+            return
+        }
+        if (autoAdvance && PlayQueue.items.isNotEmpty()) {
+            DiagLog.log(
+                "queue",
+                "連続再生終了: 次曲なし (リピート=${repeat.label}、" +
+                    "シャッフル=${if (shuffle) "ON" else "OFF"}、" +
+                    "index=${PlayQueue.index}/${PlayQueue.items.size})"
+            )
+            AudioService.stop(this)
+            flashIcon("⏹")
+            showOverlayTemporarily()
             return
         }
         if (relatedItems.isEmpty()) {
@@ -1552,13 +1709,38 @@ class PlayerActivity : Activity() {
         switchTo(relatedItems[relatedIndex], reason)
     }
 
-    /** 前へ: キュー優先、無ければ戻り履歴。 */
+    /** 同じ曲を最初から再生する (リピート1曲など)。 */
+    private fun replayCurrent(reason: String) {
+        val p = player ?: return
+        completed = false
+        userPaused = false
+        runCatching {
+            p.seekTo(0L)
+            p.play()
+        }
+        if (audioOnlyMode || Store.backgroundAudio(this)) {
+            detail?.let { AudioService.start(this, it.title) }
+        }
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+        DiagLog.log("queue", "同じ曲を最初から ($reason) index=${PlayQueue.index}")
+        flashIcon("🔁")
+        showOverlayTemporarily()
+    }
+
+    /** 前へ: キュー優先 (シャッフル中は辿ってきた履歴)、無ければ戻り履歴。 */
     private fun navigatePrevious(reason: String) {
-        val queuePrev = PlayQueue.previous()
-        if (queuePrev != null) {
-            PlayQueue.index--
-            DiagLog.log("queue", "前へ ($reason) index=${PlayQueue.index}/${PlayQueue.items.size}")
-            switchTo(queuePrev, reason, pushBack = false)
+        val shuffle = Store.shuffle(this)
+        val repeat = Store.repeatMode(this)
+        val advance = PlayQueue.peekPrevious(shuffle, repeat)
+        if (advance != null) {
+            DiagLog.log(
+                "queue",
+                "前へ ($reason) 選択=${advance.reason}" +
+                    " index=${PlayQueue.index}->${advance.newIndex}/${PlayQueue.items.size}" +
+                    " シャッフル=${if (shuffle) "ON" else "OFF"} リピート=${repeat.label}"
+            )
+            PlayQueue.commitPrevious(advance, shuffle)
+            switchTo(advance.item, reason, pushBack = false)
             return
         }
         val prev = backStack.removeLastOrNull()
@@ -1848,6 +2030,8 @@ class PlayerActivity : Activity() {
         refreshFullscreenButton()
         refreshAudioToggleButton()
         refreshTransferButton()
+        refreshShuffleRepeatButtons()
+        container.post { applyBottomMargins() }
         DiagLog.log("player", "onResume ${DiagLog.displayInfo(this)}")
         if (backgroundPlaying) {
             // 音声継続から復帰: 映像面を付け直してそのまま再生を続ける

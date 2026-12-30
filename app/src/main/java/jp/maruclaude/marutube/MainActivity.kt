@@ -52,6 +52,10 @@ class MainActivity : Activity() {
     private var currentPlaylist: Playlist? = null
     private lateinit var qualityLabel: TextView
     private var notifButton: android.widget.Button? = null
+    // 0.6.1: 再生リスト画面のシャッフル/リピート切替
+    private var playlistModeRow: LinearLayout? = null
+    private var shuffleButton: android.widget.Button? = null
+    private var repeatButton: android.widget.Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,6 +71,7 @@ class MainActivity : Activity() {
         DiagLog.log("main", "onResume ${DiagLog.displayInfo(this)}")
         if (::qualityLabel.isInitialized) updateQualityLabel()
         refreshNotificationButton()
+        refreshPlaylistModeButtons()
         when (mode) {
             Mode.HISTORY -> showHistory()
             Mode.PLAYLISTS -> showPlaylists()
@@ -350,6 +355,39 @@ class MainActivity : Activity() {
         refreshNotificationButton()
         root.addView(settingsSection)
 
+        // シャッフル/リピート切替 (0.6.1)。再生リスト表示中だけ出す。
+        playlistModeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
+        shuffleButton = Ui.button(this, "").apply {
+            setOnClickListener {
+                val next = !Store.shuffle(this@MainActivity)
+                Store.setShuffle(this@MainActivity, next)
+                PlayQueue.resetShuffleHistory()
+                refreshPlaylistModeButtons()
+                DiagLog.log("main", "シャッフル切替 -> ${if (next) "ON" else "OFF"} (再生リスト画面)")
+                setStatus(if (next) "シャッフル再生ON: ランダムな順で再生します" else "順番再生に戻しました")
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        }
+        repeatButton = Ui.button(this, "").apply {
+            setOnClickListener {
+                val next = Store.repeatMode(this@MainActivity).next()
+                Store.setRepeatMode(this@MainActivity, next)
+                refreshPlaylistModeButtons()
+                DiagLog.log("main", "リピート切替 -> ${next.label} (再生リスト画面)")
+                setStatus("リピート: ${next.label}")
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        playlistModeRow?.addView(shuffleButton)
+        playlistModeRow?.addView(repeatButton)
+        root.addView(playlistModeRow)
+        refreshPlaylistModeButtons()
+
         progress = ProgressBar(this).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -441,6 +479,7 @@ class MainActivity : Activity() {
                 setError("検索: $query", "検索に失敗: ${error.summary}", error.detail)
             } else {
                 mode = Mode.SEARCH
+                refreshPlaylistModeButtons()
                 items = results.toMutableList()
                 searchHasNext = hasNext
                 resultAdapter.notifyDataSetChanged()
@@ -622,8 +661,21 @@ class MainActivity : Activity() {
 
     // ---- 0.5: 履歴・再生リスト表示 ----
 
+    private fun refreshPlaylistModeButtons() {
+        shuffleButton?.text = "🔀 シャッフル: " +
+            if (Store.shuffle(this)) "ON" else "OFF"
+        repeatButton?.text = "🔁 リピート: ${Store.repeatMode(this).label}"
+        playlistModeRow?.visibility =
+            if (mode == Mode.PLAYLIST_ITEMS || mode == Mode.PLAYLISTS) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+    }
+
     private fun showSearchResults() {
         mode = Mode.SEARCH
+        refreshPlaylistModeButtons()
         resultAdapter.notifyDataSetChanged()
         refreshLoadMoreFooter()
         setStatus(if (items.isEmpty()) "検索結果はまだありません" else "${items.size}件 (タップで再生、長押しでリスト追加)")
@@ -631,6 +683,7 @@ class MainActivity : Activity() {
 
     private fun showHistory() {
         mode = Mode.HISTORY
+        refreshPlaylistModeButtons()
         historyEntries = Store.history(this)
         items = historyEntries.map { it.item }.toMutableList()
         resultAdapter.notifyDataSetChanged()
@@ -644,6 +697,7 @@ class MainActivity : Activity() {
 
     private fun showPlaylists() {
         mode = Mode.PLAYLISTS
+        refreshPlaylistModeButtons()
         playlists = Store.playlists(this)
         items = playlists.map {
             VideoItem("", "📃 ${it.name}", "${it.items.size}件", -1, it.items.firstOrNull()?.thumbnailUrl)
@@ -661,6 +715,7 @@ class MainActivity : Activity() {
             return
         }
         mode = Mode.PLAYLIST_ITEMS
+        refreshPlaylistModeButtons()
         currentPlaylist = list
         items = list.items.toMutableList()
         resultAdapter.notifyDataSetChanged()

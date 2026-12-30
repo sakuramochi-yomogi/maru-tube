@@ -23,6 +23,16 @@ enum class Quality(val label: String, val maxHeight: Int) {
     }
 }
 
+/** リピート再生モード (0.6.1)。OFF→全曲→1曲の順に切り替わる。 */
+enum class RepeatMode(val label: String) {
+    OFF("OFF"),
+    ALL("全曲"),
+    ONE("1曲"),
+    ;
+
+    fun next(): RepeatMode = entries[(ordinal + 1) % entries.size]
+}
+
 /** 履歴1件。位置はミリ秒。 */
 data class HistoryEntry(
     val item: VideoItem,
@@ -47,6 +57,8 @@ object Store {
     private const val KEY_FILL = "fill_mode"
     private const val KEY_BG_AUDIO = "background_audio"
     private const val KEY_MUSIC_SEARCH = "music_search_only"
+    private const val KEY_SHUFFLE = "shuffle_play"
+    private const val KEY_REPEAT = "repeat_mode"
     private const val KEY_HISTORY = "history"
     private const val KEY_PLAYLISTS = "playlists"
     private const val HISTORY_MAX = 50
@@ -91,6 +103,26 @@ object Store {
     fun setMusicSearchOnly(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_MUSIC_SEARCH, enabled).apply()
         DiagLog.log("store", "音楽のみ検索=${if (enabled) "ON" else "OFF"}")
+    }
+
+    /** シャッフル (ランダム) 再生 (0.6.1)。再生リスト等のキューに効く。 */
+    fun shuffle(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SHUFFLE, false)
+
+    fun setShuffle(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHUFFLE, enabled).apply()
+        DiagLog.log("store", "シャッフル=${if (enabled) "ON" else "OFF"}")
+    }
+
+    /** リピート再生 (0.6.1)。OFF/全曲/1曲。 */
+    fun repeatMode(context: Context): RepeatMode =
+        runCatching {
+            RepeatMode.valueOf(prefs(context).getString(KEY_REPEAT, RepeatMode.OFF.name)!!)
+        }.getOrDefault(RepeatMode.OFF)
+
+    fun setRepeatMode(context: Context, mode: RepeatMode) {
+        prefs(context).edit().putString(KEY_REPEAT, mode.name).apply()
+        DiagLog.log("store", "リピート=${mode.label}")
     }
 
     // ---- 履歴 ----
@@ -242,10 +274,17 @@ object PlayQueue {
     var items: List<VideoItem> = emptyList()
     var index: Int = -1
 
+    /**
+     * シャッフル時の「前へ」用に、辿ってきたindexの履歴を持つ (0.6.1)。
+     * ランダムに飛んだ先から前へ戻ると、実際に聴いていた曲へ戻れる。
+     */
+    private val shuffleHistory = mutableListOf<Int>()
+
     fun set(name: String, items: List<VideoItem>, index: Int) {
         this.name = name
         this.items = items
         this.index = index
+        shuffleHistory.clear()
         DiagLog.log("queue", "キュー設定 name=$name 件数=${items.size} index=$index")
     }
 
@@ -253,10 +292,87 @@ object PlayQueue {
         name = ""
         items = emptyList()
         index = -1
+        shuffleHistory.clear()
     }
 
     fun current(): VideoItem? = items.getOrNull(index)
-    fun next(): VideoItem? = items.getOrNull(index + 1)
-    fun previous(): VideoItem? = items.getOrNull(index - 1)
-    fun hasNext(): Boolean = next() != null
+
+    /** 次曲の選択結果。reasonは診断ログ用 (順番/シャッフル/リピート等)。 */
+    data class Advance(val item: VideoItem, val newIndex: Int, val reason: String)
+
+    /**
+     * 次の曲を選ぶ (0.6.1 シャッフル/リピート対応)。indexはまだ動かさない。
+     * - リピート1曲は自動遷移 (曲の終了時) のときだけ同じ曲を返す。
+     *   手動の「次へ」は通常通り次曲へ進む。
+     * - シャッフルONなら現在と違う曲をランダムに選ぶ (同じ曲の連続なし)。
+     * - 順番再生で最後まで来たら、リピート全曲なら先頭へ戻り、OFFならnull。
+     */
+    fun peekNext(shuffle: Boolean, repeat: RepeatMode, autoAdvance: Boolean): Advance? {
+        if (items.isEmpty() || index !in items.indices) return null
+        if (autoAdvance && repeat == RepeatMode.ONE) {
+            return Advance(items[index], index, "リピート1曲")
+        }
+        if (shuffle && items.size > 1) {
+            var candidate = index
+            while (candidate == index) {
+                candidate = items.indices.random()
+            }
+            return Advance(items[candidate], candidate, "シャッフル")
+        }
+        if (index + 1 < items.size) {
+            return Advance(items[index + 1], index + 1, "順番")
+        }
+        if (repeat == RepeatMode.ALL) {
+            // 1曲だけのリストでも全曲リピートなら同じ曲を繰り返す
+            return Advance(items[0], 0, "リピート全曲で先頭へ")
+        }
+        if (shuffle && items.size == 1 && autoAdvance) {
+            // シャッフルONで1曲だけなら繰り返しになる (止めたい場合はOFFに)
+            return Advance(items[0], 0, "シャッフル(1曲のみ)")
+        }
+        return null
+    }
+
+    /** peekNextの結果を確定し、シャッフル履歴へ現在位置を積む。 */
+    fun commitNext(advance: Advance, shuffle: Boolean) {
+        if (shuffle && advance.newIndex != index) {
+            shuffleHistory.add(index)
+            if (shuffleHistory.size > 200) shuffleHistory.removeAt(0)
+        }
+        index = advance.newIndex
+    }
+
+    /**
+     * 前の曲を選ぶ。シャッフル中は実際に辿ってきた履歴を戻る。
+     * 履歴が無ければ順番の前へ (先頭でリピート全曲なら末尾へ)。
+     */
+    fun peekPrevious(shuffle: Boolean, repeat: RepeatMode): Advance? {
+        if (items.isEmpty() || index !in items.indices) return null
+        if (shuffle) {
+            val prev = shuffleHistory.lastOrNull()
+            if (prev != null && prev in items.indices && prev != index) {
+                return Advance(items[prev], prev, "シャッフル履歴を戻る")
+            }
+        }
+        if (index - 1 >= 0) {
+            return Advance(items[index - 1], index - 1, "順番")
+        }
+        if (repeat == RepeatMode.ALL && items.size > 1) {
+            return Advance(items[items.lastIndex], items.lastIndex, "リピート全曲で末尾へ")
+        }
+        return null
+    }
+
+    /** peekPreviousの結果を確定する。シャッフル履歴から戻った分を取り除く。 */
+    fun commitPrevious(advance: Advance, shuffle: Boolean) {
+        if (shuffle && shuffleHistory.lastOrNull() == advance.newIndex) {
+            shuffleHistory.removeAt(shuffleHistory.lastIndex)
+        }
+        index = advance.newIndex
+    }
+
+    /** シャッフル切替時に履歴を捨てる (ON/OFFどちらの方向でも)。 */
+    fun resetShuffleHistory() {
+        shuffleHistory.clear()
+    }
 }
