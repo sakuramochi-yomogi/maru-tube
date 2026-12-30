@@ -122,16 +122,41 @@ DIAG_OK=0
 if grep -q "診断をコピー" artifacts/01-launch.xml; then DIAG_OK=1; fi
 echo "diagnostics copy button present: $DIAG_OK"
 
-# --- 0.5 UI存在確認: 履歴/再生リスト/画質設定 ---
+# --- 0.5/0.6 UI存在確認: 履歴/再生リストは常時表示、画質等は設定折りたたみ内 ---
 UI05_OK=1
-for label in "履歴・続きから" "再生リスト" "画質:" "音声のみ" "画面OFFでも音声継続"; do
+for label in "履歴・続きから" "再生リスト" "⚙ 設定"; do
   if grep -q "$label" artifacts/01-launch.xml; then
-    echo "0.5 UI present: $label"
+    echo "main UI present: $label"
   else
-    echo "::error::0.5 UI missing on main screen: $label"
+    echo "::error::main UI missing: $label"
     UI05_OK=0
   fi
 done
+# 設定を開いて画質・音声継続・通知導線を確認し、閉じて戻す (0.6)
+SETTINGS_POS=$(center_of artifacts/01-launch.xml "⚙ 設定")
+if [ -n "$SETTINGS_POS" ]; then
+  adb shell input tap $SETTINGS_POS
+  sleep 3
+  dump_ui "01e-settings.xml"
+  shot "01e-settings.png"
+  for label in "画質:" "音声のみ" "画面OFFでも音声継続"; do
+    if grep -q "$label" artifacts/01e-settings.xml; then
+      echo "settings UI present: $label"
+    else
+      echo "::error::settings UI missing: $label"
+      UI05_OK=0
+    fi
+  done
+  CLOSE_POS=$(center_of artifacts/01e-settings.xml "⚙ 設定を閉じる")
+  if [ -n "$CLOSE_POS" ]; then
+    adb shell input tap $CLOSE_POS
+    sleep 2
+    dump_ui "01-launch.xml"
+  fi
+else
+  echo "::error::settings toggle not found"
+  UI05_OK=0
+fi
 # 履歴画面を開いて確認して戻る
 HIST_POS=$(center_of artifacts/01-launch.xml "履歴・続きから")
 if [ -n "$HIST_POS" ]; then
@@ -257,6 +282,12 @@ shot "03-search.png"
 adb logcat -d > artifacts/logcat-search.txt 2>/dev/null || true
 
 echo "=== search outcome: $OUTCOME ==="
+# 0.6: 追加読み込みUI (もっと見る) が出ていれば記録する (次ページ有無はYouTube側依存のため警告のみ)
+if grep -q "もっと見る" artifacts/03-search.xml; then
+  echo "load-more UI present (もっと見る)"
+else
+  echo "::warning::load-more UI not shown (no next page or search failed)"
+fi
 grep -o 'text="[^"]*件 (タップで再生)"' artifacts/03-search.xml || true
 grep -o 'text="検索に失敗[^"]*"' artifacts/03-search.xml || true
 

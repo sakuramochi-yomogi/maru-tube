@@ -43,6 +43,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.atan2
@@ -63,6 +64,42 @@ class PlayerActivity : Activity() {
         const val EXTRA_RESUME_MS = "resume_ms"
         /** タップ時刻 (elapsedRealtime)。開始までの所要時間計測用。 */
         const val EXTRA_TAP_MS = "tap_ms"
+        /** 既存プレイヤーを引き継いで継続再生する (0.6 画面移行)。 */
+        const val EXTRA_CONTINUE = "continue_playback"
+
+        /**
+         * 再生セッション (0.6): ExoPlayerインスタンスと再生状態をActivityの外に保持し、
+         * メイン画面⇔丸画面の移行時に新しいActivityが引き継ぐ。
+         * 作り直しによる再バッファ (音声の途切れ) を避けるため。
+         */
+        class Session(
+            var player: ExoPlayer,
+            var owner: PlayerActivity?,
+            var listener: Player.Listener?,
+            var videoUrl: String,
+            var detail: VideoDetail?,
+            var quality: Quality,
+            var lastVideoQuality: Quality,
+            var audioOnlyMode: Boolean,
+            var relatedItems: List<VideoItem> = emptyList(),
+            var relatedIndex: Int = -1,
+            var relatedLoaded: Boolean = false,
+            var backStack: List<VideoItem> = emptyList(),
+            var recoveryAttempts: Int = 0,
+            var prepared: Boolean = false,
+            var userPaused: Boolean = false,
+            var completed: Boolean = false,
+            var lastKnownPositionMs: Long = 0L,
+            var transferring: Boolean = false,
+        )
+
+        private var session: Session? = null
+
+        /** 同じ動画が再生セッションとして生きていて引き継げるか。 */
+        fun hasContinuable(url: String): Boolean {
+            val s = session ?: return false
+            return s.player.playbackState != Player.STATE_IDLE && s.videoUrl == url
+        }
 
         /** 現在生きているプレイヤー (二重生成防止用、弱参照)。 */
         private var activeRef: java.lang.ref.WeakReference<PlayerActivity>? = null
@@ -162,6 +199,10 @@ class PlayerActivity : Activity() {
     private var lastVideoQuality: Quality = Quality.P720
     /** メイン画面の全画面モード (横向き没入、0.5.2)。丸画面のフィルとは別物。 */
     private var fullscreenMode = false
+    /** メイン全画面用の直線シークバー (0.6)。丸画面ではアークのまま。 */
+    private var seekBar: SeekBar? = null
+    private var seekDragging = false
+    private var transferButton: android.widget.Button? = null
     private lateinit var volumeKeys: VolumeLongPress
     private val hideOverlayRunnable = Runnable { setOverlayVisible(false) }
 
@@ -212,7 +253,17 @@ class PlayerActivity : Activity() {
         ThumbLoader.load(intent?.getStringExtra(EXTRA_THUMBNAIL)) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
-        loadDetail(resumeMs = initialResumeMs, fromTap = true)
+        refreshTransferButton()
+        // 画面移行 (0.6): 既存プレイヤーを引き継げれば再バッファなしで継続する
+        val continuePlayback = intent?.getBooleanExtra(EXTRA_CONTINUE, false) == true
+        if (continuePlayback && tryAdoptSession()) {
+            // 引き継ぎ成功。情報取得も再生開始もやり直さない
+        } else {
+            if (continuePlayback) {
+                DiagLog.log("player", "画面移行: 引き継げるセッションが無いため通常開始")
+            }
+            loadDetail(resumeMs = initialResumeMs, fromTap = true)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -220,6 +271,18 @@ class PlayerActivity : Activity() {
         setIntent(intent)
         val newUrl = intent.getStringExtra(EXTRA_URL) ?: return
         DiagLog.log("player", "onNewIntent ${DiagLog.displayInfo(this)} host=${DiagLog.hostOf(newUrl)}")
+        if (newUrl == videoUrl && intent.getBooleanExtra(EXTRA_CONTINUE, false)) {
+            // システムが既存タスクを移してきた場合。そのまま継続再生する
+            session?.transferring = false
+            DiagLog.log(
+                "player",
+                "画面移行: 既存プレイヤーで継続 (onNewIntent) pos=${lastKnownPositionMs}ms ${DiagLog.displayInfo(this)}"
+            )
+            refreshTransferButton()
+            refreshFullscreenButton()
+            showOverlayTemporarily()
+            return
+        }
         if (newUrl != videoUrl) {
             tapAtMs = intent.getLongExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
             switchTo(
@@ -289,7 +352,11 @@ class PlayerActivity : Activity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surfaceReady = false
                 DiagLog.log("player", "surface破棄 pos=${lastKnownPositionMs}ms")
-                runCatching { player?.clearVideoSurfaceView(surfaceView) }
+                // 画面移行中・引き継ぎ済みの旧画面は、新画面の映像面を外さない (0.6)
+                val sess = session
+                if (sess == null || (sess.owner === this@PlayerActivity && !sess.transferring)) {
+                    runCatching { player?.clearVideoSurfaceView(surfaceView) }
+                }
             }
         })
         container.addView(
@@ -409,6 +476,61 @@ class PlayerActivity : Activity() {
             Gravity.TOP or Gravity.END,
         ).apply { setMargins(0, margin, margin, 0) })
         refreshFullscreenButton()
+
+        // 画面移行ボタン (0.6): メイン⇔丸画面へ再生を継続したまま移る
+        transferButton = Ui.button(this, "").apply {
+            setOnClickListener { transferToOtherDisplay("移行ボタン") }
+        }
+        overlay.addView(transferButton, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 44f),
+            Gravity.TOP or Gravity.START,
+        ).apply { setMargins(margin, margin, 0, 0) })
+
+        // メイン全画面用の直線シークバー (0.6)。全画面中だけ表示し、アークは隠す。
+        seekBar = SeekBar(this).apply {
+            max = 1000
+            visibility = View.GONE
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val p = player ?: return
+                    if (p.duration > 0) {
+                        val targetMs = p.duration * progress / 1000
+                        timeLabel.text = "⏩ ${formatDuration(targetMs / 1000)} / " +
+                            formatDuration(p.duration / 1000)
+                    }
+                }
+
+                override fun onStartTrackingTouch(bar: SeekBar?) {
+                    seekDragging = true
+                    setOverlayVisible(true)
+                    handler.removeCallbacks(hideOverlayRunnable)
+                }
+
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    seekDragging = false
+                    val p = player ?: return
+                    if (!prepared || p.duration <= 0) return
+                    val fromMs = p.currentPosition
+                    val targetMs = p.duration * (bar?.progress ?: 0) / 1000
+                    p.seekTo(targetMs)
+                    lastProgressAtMs = SystemClock.elapsedRealtime()
+                    DiagLog.log("player", "全画面シーク ${fromMs}ms -> ${targetMs}ms")
+                    updateTimeLabel()
+                    showOverlayTemporarily()
+                }
+            })
+        }
+        overlay.addView(seekBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ).apply {
+            setMargins(
+                Ui.dp(this@PlayerActivity, 24f), 0,
+                Ui.dp(this@PlayerActivity, 24f),
+                margin + Ui.dp(this@PlayerActivity, 56f),
+            )
+        })
 
         container.addView(
             overlay,
@@ -551,7 +673,7 @@ class PlayerActivity : Activity() {
             val dist = hypot(event.x - cx, event.y - cy)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    arcCandidate = dist > radius * 0.80f && prepared
+                    arcCandidate = dist > radius * 0.80f && prepared && !fullscreenMode
                     arcEngaged = false
                     if (arcCandidate) {
                         arcStartFraction = angleFraction(event.x - cx, event.y - cy)
@@ -705,6 +827,7 @@ class PlayerActivity : Activity() {
             relatedItems = items
             relatedIndex = -1
             relatedLoaded = true
+            syncSession()
         }
     }
 
@@ -738,10 +861,41 @@ class PlayerActivity : Activity() {
         if (audioOnlyMode || Store.backgroundAudio(this)) {
             AudioService.start(this, videoDetail.title)
         }
+        // 引き継ぎに失敗した旧セッションのプレイヤーが残っていたら止めてから作る
+        // (二重に音が鳴るのを防ぐ、0.6)
+        session?.let { sess ->
+            if (sess.player !== player) {
+                DiagLog.log("player", "旧セッションのプレイヤーを解放してから再生開始")
+                runCatching { sess.listener?.let { sess.player.removeListener(it) } }
+                runCatching { sess.player.stop() }
+                runCatching { sess.player.release() }
+                session = null
+            }
+        }
         try {
             val exoPlayer = buildPlayer()
             player = exoPlayer
             exoPlayer.addListener(playerListener)
+            // 画面移行用セッションとして保持する (0.6)
+            session = Session(
+                player = exoPlayer,
+                owner = this,
+                listener = playerListener,
+                videoUrl = videoUrl,
+                detail = videoDetail,
+                quality = quality,
+                lastVideoQuality = lastVideoQuality,
+                audioOnlyMode = audioOnlyMode,
+                relatedItems = relatedItems,
+                relatedIndex = relatedIndex,
+                relatedLoaded = relatedLoaded,
+                backStack = backStack.toList(),
+                recoveryAttempts = recoveryAttempts,
+                prepared = false,
+                userPaused = false,
+                completed = false,
+                lastKnownPositionMs = resumeMs,
+            )
             if (surfaceReady) exoPlayer.setVideoSurfaceView(surfaceView)
             exoPlayer.setMediaSource(buildMediaSource(videoDetail), resumeMs)
             exoPlayer.playWhenReady = true
@@ -830,6 +984,7 @@ class PlayerActivity : Activity() {
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
+            if (session?.owner !== this@PlayerActivity) return
             playbackState = state
             val stateName = when (state) {
                 Player.STATE_IDLE -> "IDLE"
@@ -893,6 +1048,7 @@ class PlayerActivity : Activity() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (session?.owner !== this@PlayerActivity) return
             DiagLog.log("player", "isPlaying=$isPlaying pos=${lastKnownPositionMs}ms")
             if (isPlaying) {
                 showBuffering(false)
@@ -915,6 +1071,7 @@ class PlayerActivity : Activity() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (session?.owner !== this@PlayerActivity) return
             prepared = false
             handler.removeCallbacks(progressTicker)
             val cause = error.cause
@@ -1122,6 +1279,9 @@ class PlayerActivity : Activity() {
     }
 
     private fun updateProgress() {
+        // 引き継ぎ済みの旧画面のtickerは動かさない (0.6)
+        val sess = session
+        if (sess != null && sess.owner !== this) return
         val p = player ?: return
         runCatching {
             val durationMs = p.duration
@@ -1134,6 +1294,9 @@ class PlayerActivity : Activity() {
             }
             if (durationMs > 0) {
                 arcView.fraction = pos.toFloat() / durationMs
+                if (fullscreenMode && !seekDragging) {
+                    seekBar?.progress = (pos * 1000 / durationMs).toInt().coerceIn(0, 1000)
+                }
             }
             updateTimeLabel()
             val now = SystemClock.elapsedRealtime()
@@ -1305,6 +1468,9 @@ class PlayerActivity : Activity() {
             return
         }
         fullscreenMode = enabled
+        // 全画面では直線バー、アークは隠す (0.6)
+        seekBar?.visibility = if (enabled) View.VISIBLE else View.GONE
+        arcView.visibility = if (enabled) View.GONE else View.VISIBLE
         requestedOrientation = if (enabled) {
             android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
@@ -1449,12 +1615,189 @@ class PlayerActivity : Activity() {
             .show()
     }
 
+    // ---- 0.6: 画面移行 (メイン⇔丸画面で再生継続) ----
+
+    /** 現在の再生状態をセッションへ書き戻す (移行・関連取得完了時など)。 */
+    private fun syncSession() {
+        val sess = session ?: return
+        if (sess.owner !== this) return
+        sess.videoUrl = videoUrl
+        sess.detail = detail
+        sess.quality = quality
+        sess.lastVideoQuality = lastVideoQuality
+        sess.audioOnlyMode = audioOnlyMode
+        sess.relatedItems = relatedItems
+        sess.relatedIndex = relatedIndex
+        sess.relatedLoaded = relatedLoaded
+        sess.backStack = backStack.toList()
+        sess.recoveryAttempts = recoveryAttempts
+        sess.prepared = prepared
+        sess.userPaused = userPaused
+        sess.completed = completed
+        sess.lastKnownPositionMs = lastKnownPositionMs
+    }
+
+    /**
+     * 既存セッションのExoPlayerをこの画面で引き継ぐ。
+     * 情報取得・prepareをやり直さないため、音声も映像も途切れず継続する。
+     * 画質・音声のみ・キュー (PlayQueueは共有)・関連動画もそのまま。
+     */
+    private fun tryAdoptSession(): Boolean {
+        val sess = session ?: return false
+        val exo = sess.player
+        if (sess.videoUrl != videoUrl) {
+            DiagLog.log("player", "画面移行: セッションの動画が違うため引き継がない")
+            return false
+        }
+        if (exo.playbackState == Player.STATE_IDLE) {
+            DiagLog.log("player", "画面移行: セッションがIDLEのため引き継がない")
+            return false
+        }
+        player = exo
+        detail = sess.detail
+        quality = sess.quality
+        lastVideoQuality = sess.lastVideoQuality
+        audioOnlyMode = sess.audioOnlyMode
+        relatedItems = sess.relatedItems
+        relatedIndex = sess.relatedIndex
+        relatedLoaded = sess.relatedLoaded
+        backStack.clear()
+        backStack.addAll(sess.backStack)
+        recoveryAttempts = sess.recoveryAttempts
+        prepared = sess.prepared
+        userPaused = sess.userPaused
+        completed = sess.completed
+        playbackState = exo.playbackState
+        lastKnownPositionMs = runCatching { exo.currentPosition }.getOrDefault(sess.lastKnownPositionMs)
+        bufferedPositionMs = runCatching { exo.bufferedPosition }.getOrDefault(lastKnownPositionMs)
+        bufferingPercent = runCatching { exo.bufferedPercentage }.getOrDefault(0)
+        wasPlayingBeforePause = exo.isPlaying
+        val now = SystemClock.elapsedRealtime()
+        lastProgressAtMs = now
+        lastBufferedProgressAtMs = now
+        // リスナーを旧画面からこの画面へ付け替える
+        sess.listener?.let { runCatching { exo.removeListener(it) } }
+        exo.addListener(playerListener)
+        sess.listener = playerListener
+        sess.owner = this
+        sess.transferring = false
+        activeRef = java.lang.ref.WeakReference(this)
+        // UI復元
+        detail?.let { d ->
+            titleLabel.text = d.title
+            metaLabel.text = "${d.uploader} / ${d.streamLabel}" + if (d.isLive) " / LIVE" else ""
+            ThumbLoader.load(d.thumbnailUrl) { bitmap ->
+                if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
+            }
+            applyAudioOnlyUi(d)
+            container.post { fitSurface(d.width, d.height) }
+        }
+        qualityButton.text = "画質: ${quality.label}"
+        refreshAudioToggleButton()
+        refreshTransferButton()
+        if (surfaceReady && !audioOnlyMode) {
+            runCatching { exo.setVideoSurfaceView(surfaceView) }
+        }
+        if (prepared) loadingView.visibility = View.GONE
+        handler.removeCallbacks(progressTicker)
+        handler.post(progressTicker)
+        updateProgress()
+        showOverlayTemporarily()
+        DiagLog.log(
+            "player",
+            "画面移行: プレイヤー引き継ぎ成功 pos=${lastKnownPositionMs}ms" +
+                " state=$playbackState playWhenReady=${exo.playWhenReady}" +
+                " 画質=${quality.label} audioOnly=$audioOnlyMode 関連=${relatedItems.size}件" +
+                " ${DiagLog.displayInfo(this)} (再バッファなし)"
+        )
+        return true
+    }
+
+    private fun refreshTransferButton() {
+        val button = transferButton ?: return
+        button.text = if (isRoundDisplay()) "▣ メインへ" else "● 丸画面へ"
+    }
+
+    /**
+     * 反対側の画面へ再生を継続したまま移る。
+     * 新しいPlayerActivityを対象displayへ起動し、セッションを引き継がせる。
+     * この画面は終了するが、移行中フラグで一時停止・解放を止める。
+     */
+    private fun transferToOtherDisplay(reason: String) {
+        val onRound = isRoundDisplay()
+        val targetDisplayId = if (onRound) 0 else RoundLaunch.ROUND_DISPLAY_ID
+        if (!onRound) {
+            val displayManager = getSystemService(android.hardware.display.DisplayManager::class.java)
+            val roundDisplay = runCatching {
+                displayManager?.getDisplay(RoundLaunch.ROUND_DISPLAY_ID)
+            }.getOrNull()
+            if (roundDisplay == null) {
+                DiagLog.log("player", "画面移行: 丸画面 (displayId=2) が無いため移れない ($reason)")
+                Toast.makeText(this, "丸画面が見つかりません", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+        syncSession()
+        val sess = session
+        if (sess == null || player == null) {
+            DiagLog.log("player", "画面移行: セッションが無いため移れない ($reason)")
+            Toast.makeText(this, "再生中のみ移れます", Toast.LENGTH_SHORT).show()
+            return
+        }
+        sess.transferring = true
+        val pos = runCatching { player?.currentPosition ?: lastKnownPositionMs }
+            .getOrDefault(lastKnownPositionMs)
+        DiagLog.log(
+            "player",
+            "画面移行: ${if (onRound) "丸画面->メイン" else "メイン->丸画面"} ($reason)" +
+                " pos=${pos}ms playWhenReady=${player?.playWhenReady}"
+        )
+        saveHistoryNow(pos)
+        val intent = Intent(this, PlayerActivity::class.java).apply {
+            putExtra(EXTRA_URL, videoUrl)
+            putExtra(EXTRA_TITLE, detail?.title)
+            putExtra(EXTRA_THUMBNAIL, detail?.thumbnailUrl)
+            putExtra(EXTRA_RESUME_MS, pos)
+            putExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
+            putExtra(EXTRA_CONTINUE, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val options = if (onRound) {
+            android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
+        } else {
+            RoundLaunch.options()
+        }
+        runCatching { startActivity(intent, options.toBundle()) }
+            .onFailure {
+                DiagLog.log(
+                    "player",
+                    "画面移行: 起動失敗 ${it.javaClass.simpleName}: ${it.message} -> 通常起動で継続を試みる"
+                )
+                runCatching { startActivity(intent) }
+            }
+        // 旧画面を閉じる。onPause/onDestroyは移行中フラグを見て
+        // 一時停止・プレイヤー解放・サービス停止をしない。
+        finish()
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::volumeKeys.isInitialized && volumeKeys.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
     override fun onPause() {
+        // 画面移行中・引き継ぎ済みの旧画面は再生を止めない (0.6)
+        val sess = session
+        if (sess != null && (sess.transferring || sess.owner !== this)) {
+            DiagLog.log(
+                "player",
+                "onPause (画面移行のため一時停止しない) pos=${lastKnownPositionMs}ms"
+            )
+            handler.removeCallbacks(progressTicker)
+            super.onPause()
+            return
+        }
+        syncSession()
         val p = player
         wasPlayingBeforePause = prepared && runCatching { p?.isPlaying == true }.getOrDefault(false)
         DiagLog.log(
@@ -1504,6 +1847,7 @@ class PlayerActivity : Activity() {
         Ui.forceRoundWindow(this)
         refreshFullscreenButton()
         refreshAudioToggleButton()
+        refreshTransferButton()
         DiagLog.log("player", "onResume ${DiagLog.displayInfo(this)}")
         if (backgroundPlaying) {
             // 音声継続から復帰: 映像面を付け直してそのまま再生を続ける
@@ -1527,11 +1871,19 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         DiagLog.log("player", "onDestroy pos=${lastKnownPositionMs}ms")
-        saveHistoryNow(lastKnownPositionMs)
-        AudioService.stop(this)
-        if (AudioService.onStopRequest != null) AudioService.onStopRequest = null
         handler.removeCallbacks(progressTicker)
-        releasePlayer()
+        // 画面移行で引き継がれた旧画面は、プレイヤーもサービスも止めない (0.6)
+        val sess = session
+        val handedOff = sess != null && sess.player === player &&
+            (sess.transferring || sess.owner !== this)
+        if (handedOff) {
+            DiagLog.log("player", "onDestroy (画面移行のためプレイヤーは継続)")
+        } else {
+            saveHistoryNow(lastKnownPositionMs)
+            AudioService.stop(this)
+            if (AudioService.onStopRequest != null) AudioService.onStopRequest = null
+            releasePlayer()
+        }
         if (activeRef?.get() === this) activeRef = null
         super.onDestroy()
         // 二重生成防止: 既存プレイヤーの終了を待っていた起動があればここで実行
@@ -1542,6 +1894,7 @@ class PlayerActivity : Activity() {
     }
 
     private fun releasePlayer() {
+        if (session?.player === player) session = null
         player?.let {
             runCatching { it.removeListener(playerListener) }
             runCatching { it.clearVideoSurfaceView(surfaceView) }

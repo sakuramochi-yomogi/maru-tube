@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
+import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.ImageView
@@ -33,8 +34,15 @@ class MainActivity : Activity() {
     private var lastErrorReport: String? = null
     private lateinit var progress: ProgressBar
     private lateinit var listView: ListView
-    private var items: List<VideoItem> = emptyList()
+    private var items: MutableList<VideoItem> = mutableListOf()
     private var lastQuery: String = ""
+    // 0.6: 検索の追加読み込み
+    private var lastMusicOnly: Boolean = false
+    private var searchHasNext: Boolean = false
+    private var loadingMore: Boolean = false
+    private lateinit var resultAdapter: ResultAdapter
+    private lateinit var loadMoreButton: android.widget.Button
+    private lateinit var settingsSection: LinearLayout
 
     // 0.5: リスト表示モード
     private enum class Mode { SEARCH, HISTORY, PLAYLISTS, PLAYLIST_ITEMS }
@@ -79,17 +87,31 @@ class MainActivity : Activity() {
     }
 
     private fun buildLayout(): View {
-        val pad = Ui.dp(this, 16f)
+        // 0.6: 検索結果リストを大きく取るため、設定・URL・診断類は
+        // 折りたたみセクションへ寄せ、常時表示は検索と結果に絞る。
+        val pad = Ui.dp(this, 12f)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Ui.BG)
-            setPadding(pad, pad, pad, pad)
+            setPadding(pad, pad, pad, 0)
         }
 
-        root.addView(Ui.label(this, "まるチューブ", 24f, bold = true))
-        root.addView(Ui.selectable(Ui.label(this, Ui.diagnostics(this), 11f, Ui.MUTED)).apply {
-            setPadding(0, Ui.dp(this@MainActivity, 2f), 0, Ui.dp(this@MainActivity, 12f))
+        // ヘッダー: タイトル + 診断コピー (常時表示)
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(Ui.label(this, "まるチューブ", 20f, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        headerRow.addView(Ui.button(this, "診断をコピー").apply {
+            setOnClickListener {
+                DiagLog.log("main", "診断をコピー")
+                Ui.copyToClipboard(this@MainActivity, "まるチューブ 診断報告", DiagLog.report(this@MainActivity))
+                setStatus("診断をコピーしました。貼って送ってください")
+            }
+        })
+        root.addView(headerRow)
 
         // 前回クラッシュ記録があれば最上部に表示 (コピー・消去可能)
         CrashLog.read(this)?.let { crashText ->
@@ -99,14 +121,14 @@ class MainActivity : Activity() {
                 setPadding(pad, pad, pad, pad)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = Ui.dp(this@MainActivity, 12f) }
+                ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
             }
             crashSection.addView(Ui.label(this, "前回クラッシュしました", 15f, bold = true))
             val crashLabel = Ui.selectable(Ui.label(this, crashText, 11f, Ui.MUTED))
             crashSection.addView(ScrollView(this).apply {
                 addView(crashLabel)
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 160f)
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 120f)
                 ).apply {
                     topMargin = Ui.dp(this@MainActivity, 6f)
                     bottomMargin = Ui.dp(this@MainActivity, 8f)
@@ -134,7 +156,10 @@ class MainActivity : Activity() {
         }
 
         // 検索行
-        val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
         searchInput = EditText(this).apply {
             hint = "キーワードで検索"
             setTextColor(Ui.TEXT)
@@ -160,11 +185,15 @@ class MainActivity : Activity() {
         searchRow.addView(searchButton)
         root.addView(searchRow)
 
-        // 音楽のみ検索の切替 (0.5.2)。YouTube Musicの曲だけが並ぶ。
+        // 音楽のみ検索 + 丸画面 (横並びでコンパクトに)
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
         val musicSearchButton = Ui.button(this, "").apply {
             fun refresh() {
-                text = "🎵 音楽のみ検索: " +
-                    if (Store.musicSearchOnly(this@MainActivity)) "ON (曲だけ)" else "OFF"
+                text = "🎵 音楽のみ: " +
+                    if (Store.musicSearchOnly(this@MainActivity)) "ON" else "OFF"
             }
             refresh()
             setOnClickListener {
@@ -176,12 +205,54 @@ class MainActivity : Activity() {
                     else "音楽のみ検索OFF: 通常の動画検索です"
                 )
             }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        }
+        actionRow.addView(musicSearchButton)
+        actionRow.addView(Ui.button(this, "● 丸画面で開く", accent = true).apply {
+            setOnClickListener { openRound() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        root.addView(actionRow)
+
+        // 表示切替: 検索結果 / 履歴・続きから / 再生リスト
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
+        fun modeButton(text: String, action: () -> Unit) = Ui.button(this, text).apply {
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        }
+        modeRow.addView(modeButton("検索結果") { showSearchResults() })
+        modeRow.addView(modeButton("履歴・続きから") { showHistory() })
+        modeRow.addView(modeButton("再生リスト") { showPlaylists() })
+        root.addView(modeRow)
+
+        // 設定の折りたたみ (0.6): URL・画質・音声継続・通知・診断表示はここ
+        val settingsToggle = Ui.button(this, "⚙ 設定").apply {
+            setOnClickListener {
+                val show = settingsSection.visibility != View.VISIBLE
+                settingsSection.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) "⚙ 設定を閉じる" else "⚙ 設定"
+                DiagLog.log("main", "設定セクション ${if (show) "開く" else "閉じる"}")
+            }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
         }
-        root.addView(musicSearchButton)
+        root.addView(settingsToggle)
 
+        settingsSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        settingsSection.addView(
+            Ui.selectable(Ui.label(this, Ui.diagnostics(this), 11f, Ui.MUTED)).apply {
+                setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+            }
+        )
         // URL行
         val urlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -215,29 +286,7 @@ class MainActivity : Activity() {
         }
         urlRow.addView(urlInput)
         urlRow.addView(playUrlButton)
-        root.addView(urlRow)
-
-        // 丸画面ボタン
-        val roundButton = Ui.button(this, "● 丸画面で開く", accent = true).apply {
-            setOnClickListener { openRound() }
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = Ui.dp(this@MainActivity, 12f) }
-        }
-        root.addView(roundButton)
-
-        // 診断コピー: 版・端末情報・直近ログ全文 (0.3)
-        val diagButton = Ui.button(this, "診断をコピー").apply {
-            setOnClickListener {
-                DiagLog.log("main", "診断をコピー")
-                Ui.copyToClipboard(this@MainActivity, "まるチューブ 診断報告", DiagLog.report(this@MainActivity))
-                setStatus("診断をコピーしました。貼って送ってください")
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
-        }
-        root.addView(diagButton)
+        settingsSection.addView(urlRow)
 
         // 画質設定 (720/480/360/音声のみ)
         val qualityRow = LinearLayout(this).apply {
@@ -261,7 +310,7 @@ class MainActivity : Activity() {
                 ).apply { leftMargin = Ui.dp(this@MainActivity, 6f) }
             })
         }
-        root.addView(qualityRow)
+        settingsSection.addView(qualityRow)
         updateQualityLabel()
 
         // 画面OFFでも音声継続 (0.5.1、既定ON)
@@ -285,10 +334,9 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
         }
-        root.addView(bgAudioButton)
+        settingsSection.addView(bgAudioButton)
 
         // 通知許可の導線 (0.5.2): 許可が無いときだけ出す。
-        // 許可が無いと裏再生の通知と停止ボタンが出ない。ダイアログは押したときだけ。
         notifButton = Ui.button(this, "通知を許可する (裏再生の通知・停止ボタン用)").apply {
             setOnClickListener {
                 DiagLog.log("main", "通知許可ボタン")
@@ -298,23 +346,9 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
         }
-        root.addView(notifButton)
+        settingsSection.addView(notifButton)
         refreshNotificationButton()
-
-        // 表示切替: 検索結果 / 履歴・続きから / 再生リスト
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
-        }
-        fun modeButton(text: String, action: () -> Unit) = Ui.button(this, text).apply {
-            setOnClickListener { action() }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
-        }
-        modeRow.addView(modeButton("検索結果") { showSearchResults() })
-        modeRow.addView(modeButton("履歴・続きから") { showHistory() })
-        modeRow.addView(modeButton("再生リスト") { showPlaylists() })
-        root.addView(modeRow)
+        root.addView(settingsSection)
 
         progress = ProgressBar(this).apply {
             visibility = View.GONE
@@ -322,13 +356,13 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = Ui.dp(this@MainActivity, 12f)
+                topMargin = Ui.dp(this@MainActivity, 6f)
             }
         }
         root.addView(progress)
 
         status = Ui.selectable(Ui.label(this, "", 13f, Ui.MUTED)).apply {
-            setPadding(0, Ui.dp(this@MainActivity, 10f), 0, Ui.dp(this@MainActivity, 6f))
+            setPadding(0, Ui.dp(this@MainActivity, 6f), 0, Ui.dp(this@MainActivity, 4f))
         }
         root.addView(status)
         copyErrorButton = Ui.button(this, "エラーをコピー").apply {
@@ -342,17 +376,40 @@ class MainActivity : Activity() {
         }
         root.addView(copyErrorButton)
 
+        // 結果リスト (残り全部を使う、0.6)
+        resultAdapter = ResultAdapter()
+        loadMoreButton = Ui.button(this, "もっと見る").apply {
+            visibility = View.GONE
+            setOnClickListener { loadMoreResults("もっと見るボタン") }
+        }
         listView = ListView(this).apply {
             divider = null
             setBackgroundColor(Ui.BG)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
+            addFooterView(loadMoreButton)
+            adapter = resultAdapter
             setOnItemClickListener { _, _, position, _ -> onListItemClick(position) }
             setOnItemLongClickListener { _, _, position, _ ->
                 onListItemLongClick(position)
                 true
             }
+            // 末尾近くまでスクロールしたら自動で追加読み込み (0.6)
+            setOnScrollListener(object : AbsListView.OnScrollListener {
+                override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) {}
+                override fun onScroll(
+                    view: AbsListView?, firstVisibleItem: Int,
+                    visibleItemCount: Int, totalItemCount: Int,
+                ) {
+                    if (mode == Mode.SEARCH && searchHasNext && !loadingMore &&
+                        totalItemCount > 0 &&
+                        firstVisibleItem + visibleItemCount >= totalItemCount - 5
+                    ) {
+                        loadMoreResults("スクロール")
+                    }
+                }
+            })
         }
         root.addView(listView)
         return root
@@ -372,19 +429,64 @@ class MainActivity : Activity() {
         }
         lastQuery = query
         val musicOnly = Store.musicSearchOnly(this)
+        lastMusicOnly = musicOnly
+        searchHasNext = false
+        loadingMore = false
+        refreshLoadMoreFooter()
         progress.visibility = View.VISIBLE
         setStatus("検索中: $query" + if (musicOnly) " (音楽のみ)" else "")
-        YouTubeRepository.search(query, musicOnly) { results, error ->
+        YouTubeRepository.search(query, musicOnly) { results, error, hasNext ->
             progress.visibility = View.GONE
             if (error != null) {
                 setError("検索: $query", "検索に失敗: ${error.summary}", error.detail)
             } else {
                 mode = Mode.SEARCH
-                items = results
-                listView.adapter = ResultAdapter()
+                items = results.toMutableList()
+                searchHasNext = hasNext
+                resultAdapter.notifyDataSetChanged()
+                refreshLoadMoreFooter()
                 setStatus("${results.size}件 (タップで再生)")
             }
         }
+    }
+
+    /** 検索結果の追加読み込み (0.6)。スクロール末尾と「もっと見る」から。 */
+    private fun loadMoreResults(reason: String) {
+        if (mode != Mode.SEARCH || loadingMore || !searchHasNext || lastQuery.isEmpty()) return
+        loadingMore = true
+        refreshLoadMoreFooter()
+        DiagLog.log("main", "追加読み込み開始 ($reason) 現在${items.size}件")
+        YouTubeRepository.searchMore(lastQuery, lastMusicOnly) { more, error, hasNext ->
+            loadingMore = false
+            if (error != null) {
+                searchHasNext = hasNext
+                refreshLoadMoreFooter()
+                setError("検索の追加読み込み", "追加読み込みに失敗: ${error.summary}", error.detail)
+                return@searchMore
+            }
+            val known = items.map { it.url }.toHashSet()
+            val added = more.filter { known.add(it.url) }
+            items.addAll(added)
+            searchHasNext = hasNext && added.isNotEmpty()
+            resultAdapter.notifyDataSetChanged()
+            refreshLoadMoreFooter()
+            DiagLog.log(
+                "main",
+                "追加読み込み完了 +${added.size}件 合計${items.size}件 次ページ=${if (searchHasNext) "有" else "無"}"
+            )
+            setStatus(
+                "${items.size}件 (タップで再生)" +
+                    if (searchHasNext) " スクロールで続きを表示" else ""
+            )
+        }
+    }
+
+    private fun refreshLoadMoreFooter() {
+        if (!::loadMoreButton.isInitialized) return
+        loadMoreButton.visibility =
+            if (mode == Mode.SEARCH && (searchHasNext || loadingMore)) View.VISIBLE else View.GONE
+        loadMoreButton.text = if (loadingMore) "読み込み中…" else "もっと見る (現在${items.size}件)"
+        loadMoreButton.isEnabled = !loadingMore
     }
 
     private fun openRound() {
@@ -442,6 +544,26 @@ class MainActivity : Activity() {
     ) {
         DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)} resume=${resumeMs}ms")
         val tapMs = android.os.SystemClock.elapsedRealtime()
+        // 同じ動画が再生中 (丸画面・裏再生含む) なら、作り直さず継続して開く (0.6)
+        if (PlayerActivity.hasContinuable(url)) {
+            DiagLog.log("main", "再生中の動画を継続してメイン画面で開く")
+            runCatching {
+                val intent = Intent(this, PlayerActivity::class.java).apply {
+                    putExtra(PlayerActivity.EXTRA_URL, url)
+                    putExtra(PlayerActivity.EXTRA_TITLE, title)
+                    putExtra(PlayerActivity.EXTRA_THUMBNAIL, thumbnailUrl)
+                    putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
+                    putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
+                    putExtra(PlayerActivity.EXTRA_CONTINUE, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                }
+                val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
+                startActivity(intent, options.toBundle())
+            }.onFailure {
+                DiagLog.log("main", "継続起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+            }
+            return
+        }
         // 既存プレイヤーが残っていたら終了させてから開く (二重生成防止)
         PlayerActivity.finishExistingThen {
             runCatching {
@@ -502,15 +624,17 @@ class MainActivity : Activity() {
 
     private fun showSearchResults() {
         mode = Mode.SEARCH
-        listView.adapter = ResultAdapter()
+        resultAdapter.notifyDataSetChanged()
+        refreshLoadMoreFooter()
         setStatus(if (items.isEmpty()) "検索結果はまだありません" else "${items.size}件 (タップで再生、長押しでリスト追加)")
     }
 
     private fun showHistory() {
         mode = Mode.HISTORY
         historyEntries = Store.history(this)
-        items = historyEntries.map { it.item }
-        listView.adapter = ResultAdapter()
+        items = historyEntries.map { it.item }.toMutableList()
+        resultAdapter.notifyDataSetChanged()
+        refreshLoadMoreFooter()
         setStatus(
             if (historyEntries.isEmpty()) "履歴はまだありません"
             else "履歴 ${historyEntries.size}件 (タップで続きから、長押しで削除)"
@@ -523,8 +647,9 @@ class MainActivity : Activity() {
         playlists = Store.playlists(this)
         items = playlists.map {
             VideoItem("", "📃 ${it.name}", "${it.items.size}件", -1, it.items.firstOrNull()?.thumbnailUrl)
-        }
-        listView.adapter = ResultAdapter()
+        }.toMutableList()
+        resultAdapter.notifyDataSetChanged()
+        refreshLoadMoreFooter()
         setStatus("再生リスト ${playlists.size}件 (タップで開く、長押しで削除。作成は動画の長押しから)")
         DiagLog.log("main", "再生リスト一覧 ${playlists.size}件")
     }
@@ -537,8 +662,9 @@ class MainActivity : Activity() {
         }
         mode = Mode.PLAYLIST_ITEMS
         currentPlaylist = list
-        items = list.items
-        listView.adapter = ResultAdapter()
+        items = list.items.toMutableList()
+        resultAdapter.notifyDataSetChanged()
+        refreshLoadMoreFooter()
         setStatus("📃 ${list.name} ${list.items.size}件 (タップで連続再生、長押しで削除)")
         DiagLog.log("main", "リスト表示 件数=${list.items.size}")
     }
@@ -703,7 +829,7 @@ class MainActivity : Activity() {
                 }
                 clipToOutline = true
                 layoutParams = LinearLayout.LayoutParams(
-                    Ui.dp(this@MainActivity, 128f), Ui.dp(this@MainActivity, 72f)
+                    Ui.dp(this@MainActivity, 112f), Ui.dp(this@MainActivity, 63f)
                 )
                 tag = item.thumbnailUrl
             }

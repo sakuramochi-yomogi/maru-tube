@@ -28,6 +28,8 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.Page
+import org.schabi.newpipe.extractor.search.SearchExtractor
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
@@ -115,14 +117,30 @@ object YouTubeRepository {
     }
 
     /**
+     * 検索セッション (0.6 追加読み込み用)。extractorと次ページを保持し、
+     * searchMore で続きを取得する。新しい検索で置き換わる。
+     */
+    private class SearchSession(
+        val query: String,
+        val musicOnly: Boolean,
+        val extractor: SearchExtractor,
+        var nextPage: Page?,
+        var pageCount: Int = 1,
+    )
+
+    @Volatile
+    private var searchSession: SearchSession? = null
+
+    /**
      * 結果はメインスレッドで返す。error が非nullなら失敗 (短い日本語+例外種別)。
+     * hasNext=true なら searchMore で続きが取れる (0.6)。
      * musicOnly=true のときはYouTube Musicの曲検索フィルタ (MUSIC_SONGS) を使う (0.5.2)。
      * 曲として登録されているものだけが並ぶ代わり、Musicに無い動画は出てこない。
      */
     fun search(
         query: String,
         musicOnly: Boolean = false,
-        callback: (items: List<VideoItem>, error: AppError?) -> Unit,
+        callback: (items: List<VideoItem>, error: AppError?, hasNext: Boolean) -> Unit,
     ) {
         DiagLog.log(
             "search",
@@ -131,15 +149,75 @@ object YouTubeRepository {
         executor.execute {
             val result = runCatching { searchBlocking(query, musicOnly) }
             result.fold(
-                onSuccess = { DiagLog.log("search", "成功 ${it.size}件") },
+                onSuccess = {
+                    DiagLog.log("search", "成功 ${it.first.size}件 次ページ=${if (it.second) "有" else "無"}")
+                },
                 onFailure = {
                     DiagLog.log("search", "失敗 ${it.javaClass.simpleName}: ${it.message}")
                 },
             )
             mainHandler.post {
                 result.fold(
-                    onSuccess = { callback(it, null) },
-                    onFailure = { callback(emptyList(), describeError(it)) },
+                    onSuccess = { callback(it.first, null, it.second) },
+                    onFailure = { callback(emptyList(), describeError(it), false) },
+                )
+            }
+        }
+    }
+
+    /**
+     * 検索結果の続きを取得する (0.6)。直前の search と同じ条件のときだけ有効。
+     * 条件が違う・次ページが無い場合は空+hasNext=falseを返す。
+     */
+    fun searchMore(
+        query: String,
+        musicOnly: Boolean = false,
+        callback: (items: List<VideoItem>, error: AppError?, hasNext: Boolean) -> Unit,
+    ) {
+        val session = searchSession
+        if (session == null || session.query != query || session.musicOnly != musicOnly ||
+            session.nextPage == null
+        ) {
+            DiagLog.log(
+                "search",
+                "追加読み込み不可 (セッション不一致または次ページ無し)"
+            )
+            mainHandler.post { callback(emptyList(), null, false) }
+            return
+        }
+        DiagLog.log("search", "追加読み込み開始 (${session.pageCount + 1}ページ目)")
+        executor.execute {
+            val result = runCatching {
+                val page = session.nextPage ?: return@runCatching emptyList<VideoItem>() to false
+                val resultPage = session.extractor.getPage(page)
+                val items = resultPage.items.filterIsInstance<StreamInfoItem>()
+                    .map { toVideoItem(it) }
+                if (items.isEmpty()) {
+                    resultPage.errors.firstOrNull()?.let { throw it }
+                }
+                session.pageCount++
+                session.nextPage = if (resultPage.hasNextPage()) resultPage.nextPage else null
+                items to (session.nextPage != null)
+            }
+            result.fold(
+                onSuccess = {
+                    DiagLog.log(
+                        "search",
+                        "追加読み込み成功 +${it.first.size}件 (${session.pageCount}ページ目)" +
+                            " 次ページ=${if (it.second) "有" else "無"}"
+                    )
+                },
+                onFailure = {
+                    DiagLog.log(
+                        "search",
+                        "追加読み込み失敗 ${it.javaClass.simpleName}: ${it.message}"
+                    )
+                },
+            )
+            mainHandler.post {
+                result.fold(
+                    onSuccess = { callback(it.first, null, it.second) },
+                    onFailure = { callback(emptyList(), describeError(it), session.nextPage != null) },
                 )
             }
         }
@@ -326,7 +404,10 @@ object YouTubeRepository {
         isShort = item.isShortFormContent,
     )
 
-    private fun searchBlocking(query: String, musicOnly: Boolean = false): List<VideoItem> {
+    private fun searchBlocking(
+        query: String,
+        musicOnly: Boolean = false,
+    ): Pair<List<VideoItem>, Boolean> {
         init()
         val extractor = ServiceList.YouTube.getSearchExtractor(
             query,
@@ -349,7 +430,10 @@ object YouTubeRepository {
                 else "検索結果が0件でした"
             )
         }
-        return items
+        // 追加読み込み用にextractorと次ページを保持する (0.6)
+        val nextPage = if (info.hasNextPage()) info.nextPage else null
+        searchSession = SearchSession(query, musicOnly, extractor, nextPage)
+        return items to (nextPage != null)
     }
 
     /**

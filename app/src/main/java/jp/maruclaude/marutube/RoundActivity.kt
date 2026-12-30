@@ -255,7 +255,7 @@ class RoundActivity : Activity() {
         lastQuery = query
         val musicOnly = Store.musicSearchOnly(this)
         showLoading("検索中\n$query" + if (musicOnly) "\n(音楽のみ)" else "")
-        YouTubeRepository.search(query, musicOnly) { items, error ->
+        YouTubeRepository.search(query, musicOnly) { items, error, _ ->
             if (isFinishing || isDestroyed) return@search
             if (error != null) {
                 showError(error.summary, "音声/丸画面検索: $query", error.detail) { doSearch(query) }
@@ -334,6 +334,19 @@ class RoundActivity : Activity() {
             val onRound = runCatching { display?.displayId }.getOrNull() ==
                 RoundLaunch.ROUND_DISPLAY_ID
             DiagLog.log("round", "カルーセルから再生 onRound=$onRound")
+            // 同じ動画が再生中 (メイン画面・裏再生含む) なら継続して開く (0.6)
+            if (PlayerActivity.hasContinuable(item.url)) {
+                DiagLog.log("round", "再生中の動画を継続して丸画面で開く")
+                intent.putExtra(PlayerActivity.EXTRA_CONTINUE, true)
+                runCatching {
+                    if (onRound) startActivity(intent, RoundLaunch.options().toBundle())
+                    else startActivity(intent)
+                }.onFailure {
+                    DiagLog.log("round", "継続起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+                    runCatching { startActivity(intent) }
+                }
+                return@CarouselView
+            }
             // 既存プレイヤー (別display含む) を終了させてから開く。
             // 残したまま開くとbounds崩れ・二重取得の原因になった (0.5実機)。
             PlayerActivity.finishExistingThen {
