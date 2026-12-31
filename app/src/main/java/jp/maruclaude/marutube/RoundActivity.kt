@@ -340,9 +340,15 @@ class RoundActivity : Activity() {
             showHome("履歴はまだありません")
             return
         }
-        showCarousel(entries.map { it.item }, queueName = "履歴") { item ->
-            entries.firstOrNull { it.item.url == item.url }?.positionMs ?: 0L
-        }
+        // 0.9.1: 続き位置は resumeFor に名前付きで渡す。トレーリングラムダだと
+        // 最後の引数 onSelect に束縛され、タップしても再生に進まなかった (実機報告)。
+        showCarousel(
+            entries.map { it.item },
+            queueName = "履歴",
+            resumeFor = { item ->
+                entries.firstOrNull { it.item.url == item.url }?.positionMs ?: 0L
+            },
+        )
     }
 
     private fun showPlaylistPicker() {
@@ -474,11 +480,30 @@ class RoundActivity : Activity() {
         }
     }
 
+    /**
+     * 再生用カルーセル。タップで playItem へ進む。
+     * 0.9.1: 選択専用と関数を分けた。以前は resumeFor と onSelect が
+     * 同じ関数に並び、履歴の続き位置ラムダがトレーリングラムダとして
+     * onSelect に誤束縛され、タップしても再生しなかった。
+     */
     private fun showCarousel(
         items: List<VideoItem>,
         queueName: String = "検索結果",
         resumeFor: (VideoItem) -> Long = { 0L },
-        onSelect: ((VideoItem) -> Unit)? = null,
+    ) = showCarouselInternal(items, queueName, resumeFor, onSelect = null)
+
+    /** 選択専用カルーセル (登録チャンネル等)。タップでは再生せず onSelect を呼ぶ。 */
+    private fun showCarouselSelect(
+        items: List<VideoItem>,
+        queueName: String,
+        onSelect: (VideoItem) -> Unit,
+    ) = showCarouselInternal(items, queueName, resumeFor = { 0L }, onSelect = onSelect)
+
+    private fun showCarouselInternal(
+        items: List<VideoItem>,
+        queueName: String,
+        resumeFor: (VideoItem) -> Long,
+        onSelect: ((VideoItem) -> Unit)?,
     ) {
         container.removeAllViews()
         val carouselView = CarouselView(this, items) { item ->
@@ -526,8 +551,8 @@ class RoundActivity : Activity() {
         val items = channels.map {
             VideoItem(it.url, it.name, "登録チャンネル", -1, it.avatarUrl)
         }
-        showCarousel(items, queueName = "登録チャンネル") { item ->
-            val channel = channels.firstOrNull { it.url == item.url } ?: return@showCarousel
+        showCarouselSelect(items, queueName = "登録チャンネル") { item ->
+            val channel = channels.firstOrNull { it.url == item.url } ?: return@showCarouselSelect
             showChannelVideosCarousel(channel)
         }
     }
@@ -786,17 +811,38 @@ class CarouselView(
                 val dt = (event.eventTime - downTime).coerceAtLeast(1)
                 val velocityY = dy / dt * 1000f // px/sec
                 val threshold = height * 0.12f
+                val tapSlop = Ui.dp(context, 24f).toFloat()
+                // 0.9.1: 移動量が小さい場合は速度によらずタップ扱い。
+                // 短い接触のタップでも微小な動きで速度が600px/secを超え、
+                // フリック誤判定で「反応なし」に見えることがあった (実機報告)。
+                // フリックはタップ許容量を超えて動いた場合のみ速度条件も見る。
                 when {
-                    dy < -threshold || velocityY < -600f -> move(+1)
-                    dy > threshold || velocityY > 600f -> move(-1)
-                    abs(dx) < Ui.dp(context, 24f) && abs(dy) < Ui.dp(context, 24f) -> {
+                    abs(dx) < tapSlop && abs(dy) < tapSlop -> {
                         // タップ: 上部=前へ、下部=次へ、中央=再生
                         when {
-                            event.y < height * 0.20f -> move(-1)
-                            event.y > height * 0.80f -> move(+1)
-                            else -> items.getOrNull(index)?.let(onPlay)
+                            event.y < height * 0.20f -> {
+                                DiagLog.log("round", "カルーセルタップ 前 index=$index")
+                                move(-1)
+                            }
+                            event.y > height * 0.80f -> {
+                                DiagLog.log("round", "カルーセルタップ 次 index=$index")
+                                move(+1)
+                            }
+                            else -> {
+                                DiagLog.log("round", "カルーセルタップ 再生 index=$index")
+                                items.getOrNull(index)?.let(onPlay)
+                            }
                         }
                     }
+                    dy < -threshold || (dy < -tapSlop && velocityY < -600f) -> {
+                        DiagLog.log("round", "カルーセルフリック 次 index=$index")
+                        move(+1)
+                    }
+                    dy > threshold || (dy > tapSlop && velocityY > 600f) -> {
+                        DiagLog.log("round", "カルーセルフリック 前 index=$index")
+                        move(-1)
+                    }
+                    else -> DiagLog.log("round", "カルーセル判定なし index=$index")
                 }
                 return true
             }

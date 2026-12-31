@@ -17,6 +17,22 @@ PKG="jp.maruclaude.marutube"
 APK=$(ls releases/maru-tube-*.apk | sort -V | tail -n 1)
 echo "Testing APK: $APK"
 
+# 0.9.1: 丸画面履歴タップ無反応の再発防止 (静的チェック)。
+# 続き位置ラムダがトレーリングラムダで onSelect に誤束縛されると
+# タップしても再生しない。履歴は resumeFor 名前付き、選択専用は
+# showCarouselSelect 経由であることをソースで確認する
+# (エミュレータは履歴が空になりやすく実タップ検証が不安定なため)。
+ROUND_KT="app/src/main/java/jp/maruclaude/marutube/RoundActivity.kt"
+if [ -f "$ROUND_KT" ]; then
+  if grep -q "resumeFor = { item ->" "$ROUND_KT" && \
+     grep -q "showCarouselSelect(items, queueName = \"登録チャンネル\")" "$ROUND_KT"; then
+    echo "history carousel resumeFor wiring OK (static check)"
+  else
+    echo "::error::history carousel resumeFor wiring check failed"
+    exit 1
+  fi
+fi
+
 dump_ui() {
   adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1
   adb pull /sdcard/window_dump.xml "artifacts/$1" >/dev/null 2>&1
