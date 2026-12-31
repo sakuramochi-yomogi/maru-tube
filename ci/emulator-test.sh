@@ -190,9 +190,17 @@ fi
 # 再生リスト画面を開いてシャッフル/リピート切替の表示を確認 (0.6.1)
 LIST_POS=$(center_of artifacts/01-launch.xml "再生リスト")
 if [ -n "$LIST_POS" ]; then
-  adb shell input tap $LIST_POS
-  sleep 3
-  dump_ui "01f-playlists.xml"
+  # 設定変更でActivityが再生成されタップが消えることがある (0.7 run
+  # 52868992133) ため、シャッフル表示が出るまで最大3回タップし直す
+  for i in 1 2 3; do
+    adb shell input tap $LIST_POS
+    sleep 3
+    dump_ui "01f-playlists.xml"
+    if grep -q "シャッフル" artifacts/01f-playlists.xml; then break; fi
+    echo "playlist screen not opened yet (try $i), retapping"
+    LIST_POS=$(center_of artifacts/01f-playlists.xml "再生リスト")
+    [ -n "$LIST_POS" ] || break
+  done
   shot "01f-playlists.png"
   for label in "シャッフル" "リピート"; do
     if grep -q "$label" artifacts/01f-playlists.xml; then
