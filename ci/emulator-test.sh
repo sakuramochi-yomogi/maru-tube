@@ -441,6 +441,10 @@ if [ "$OUTCOME" = "results" ]; then
     echo "player state after +6s: $(player_state artifacts/05-player.xml)"
   fi
 fi
+# MediaSessionのdumpsysは、履歴フェーズでプレイヤーを閉じる前に取る
+# (閉じるとセッションも破棄されるのが正しい挙動のため、0.9)
+adb shell dumpsys media_session > artifacts/media-session.txt 2>/dev/null || true
+
 # --- 0.9: 履歴タップ→続きから再生の確認 ---
 # 再生フェーズで動画情報まで取れていれば履歴に1件入っているはず。
 # bot判定等で履歴が空なら警告のみ (YouTube側要因と切り分けられないため)。
@@ -499,7 +503,6 @@ echo "startup log version matches APK: $VERSION_OK"
 grep -o "起動 v[^ ]*" artifacts/diag-logcat.txt | head -1 || true
 # プレイヤー画面に到達していればMediaSessionが作られているはず。
 # dumpsys media_session に自パッケージのセッションが出るか見る。
-adb shell dumpsys media_session > artifacts/media-session.txt 2>/dev/null || true
 MEDIA_SESSION_OK=0
 if grep -q "$PKG" artifacts/media-session.txt; then MEDIA_SESSION_OK=1; fi
 echo "media session present in dumpsys: $MEDIA_SESSION_OK"
