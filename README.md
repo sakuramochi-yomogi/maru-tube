@@ -4,6 +4,12 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) を部品として使い、
 画面と再生は自前実装。Googleアカウント・APIキー不要。
 
+> 本アプリは YouTube / Google および NewPipe プロジェクトとは無関係の
+> 非公式クライアントです。ライセンスは GPL-3.0-or-later (`LICENSE` 参照)。
+> NewPipeExtractor (GPL-3.0-or-later) を利用しています。
+>
+> 最新APK: [`releases/maru-tube-0.7.apk`](releases/maru-tube-0.7.apk)
+
 - applicationId: `jp.maruclaude.marutube`
 - 現在の版: 0.7 (チャンネル登録・再生リスト編集・検索履歴)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
