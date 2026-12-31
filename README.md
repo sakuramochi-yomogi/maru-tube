@@ -8,10 +8,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 > 非公式クライアントです。ライセンスは GPL-3.0-or-later (`LICENSE` 参照)。
 > NewPipeExtractor (GPL-3.0-or-later) を利用しています。
 >
-> 最新APK: [`releases/maru-tube-0.8.apk`](releases/maru-tube-0.8.apk)
+> 最新APK: [`releases/maru-tube-0.9.apk`](releases/maru-tube-0.9.apk)
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.8 (まるチャーム連携: 呼び出し受け口・チャームに戻る・音の優先権)
+- 現在の版: 0.9 (MediaSession追加で音声・イヤホンから再生操作、版表示を実バージョン化)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
 ## できること (0.1〜)
@@ -125,6 +125,16 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   丸画面ホームとプレイヤーに「チャームに戻る」ボタンを追加
   (まるチャームが入っていない端末では出ない)。コードは共有せず、
   Intentの宛名と項目名という約束だけを共有する (ライセンス分離)。
+- 外部操作 (0.9): MediaSession (framework APIのみ) を持ち、まるチャームの
+  音声コマンド (一時停止/再開/次へ/前へ/再生中確認) やイヤホンの
+  メディアボタンで操作できる。曲名・アーティスト・キュー・再生状態を
+  外部へ出す。リピート/シャッフルはカスタムアクション
+  `jp.maruclaude.marutube.action.SET_REPEAT_MODE`
+  (extras `repeat_mode` = `off`|`all`|`one`) /
+  `...SET_SHUFFLE_MODE` (extras `shuffle_mode` = true|false) で受け、
+  現在のモードはPlaybackStateのextras
+  `jp.maruclaude.marutube.REPEAT_MODE` / `...SHUFFLE_MODE` に出す。
+  画面移行・裏再生中もセッションは生き続ける。
 
 ## 制限 (正直なところ)
 

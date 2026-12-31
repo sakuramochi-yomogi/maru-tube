@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.media.session.PlaybackState
 import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -68,6 +69,8 @@ class PlayerActivity : Activity() {
         const val EXTRA_CONTINUE = "continue_playback"
         /** まるチャーム連携 (0.8): 音声のみで再生開始する (mode=music)。 */
         const val EXTRA_AUDIO_ONLY = "audio_only"
+        /** 一覧タップで開いたら、一時停止/終了状態の引き継ぎでも再生する (0.9)。 */
+        const val EXTRA_PLAY_ON_OPEN = "play_on_open"
 
         /**
          * 再生セッション (0.6): ExoPlayerインスタンスと再生状態をActivityの外に保持し、
@@ -177,6 +180,10 @@ class PlayerActivity : Activity() {
     private var playbackState = Player.STATE_IDLE
     private var userPaused = false
     private var completed = false
+    /** 読み込み中に外部から一時停止されたら、再生開始時に止めたままにする (0.9)。 */
+    private var pauseWhenReady = false
+    /** 外部から停止された状態 (MediaSessionへSTOPPEDを出し続けるため、0.9)。 */
+    private var mediaStopped = false
     /** 自動復旧の試行回数 (手動の再試行・動画切替・復旧成功でリセット)。 */
     private var recoveryAttempts = 0
     /** 403復旧はしご (0.6.3): 段階的な代替試行の列と現在位置。 */
@@ -286,6 +293,7 @@ class PlayerActivity : Activity() {
                 runCatching { player?.pause() }
                 userPaused = true
                 AudioService.stop(this)
+                updateMediaState(force = true)
             }
         }
         setContentView(buildLayout())
@@ -296,6 +304,17 @@ class PlayerActivity : Activity() {
 
         val initialTitle = intent?.getStringExtra(EXTRA_TITLE)
         if (!initialTitle.isNullOrBlank()) titleLabel.text = initialTitle
+        // 外部操作用MediaSession (0.9)。読み込み中から見えるよう先に作る。
+        // 画面移行では作り直さず、操作の宛先だけこの画面へ付け替わる。
+        TubeMediaSession.ensure(this, this)
+        TubeMediaSession.updateMetadata(
+            title = initialTitle ?: "",
+            artist = "",
+            durationMs = -1L,
+            mediaId = videoUrl,
+            artUrl = intent?.getStringExtra(EXTRA_THUMBNAIL),
+        )
+        updateMediaState(force = true)
         ThumbLoader.load(intent?.getStringExtra(EXTRA_THUMBNAIL)) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
@@ -303,7 +322,12 @@ class PlayerActivity : Activity() {
         // 画面移行 (0.6): 既存プレイヤーを引き継げれば再バッファなしで継続する
         val continuePlayback = intent?.getBooleanExtra(EXTRA_CONTINUE, false) == true
         if (continuePlayback && tryAdoptSession()) {
-            // 引き継ぎ成功。情報取得も再生開始もやり直さない
+            // 引き継ぎ成功。情報取得も再生開始もやり直さない。
+            // 履歴など一覧タップで開いた場合は、一時停止/終了状態でも再生する
+            // (画面移行では付けないので、止めたまま移る挙動は変わらない、0.9)。
+            if (intent?.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false) == true) {
+                playOnOpen(initialResumeMs)
+            }
         } else {
             if (continuePlayback) {
                 DiagLog.log("player", "画面移行: 引き継げるセッションが無いため通常開始")
@@ -329,6 +353,9 @@ class PlayerActivity : Activity() {
             refreshShuffleRepeatButtons()
             applyOverlayLayout()
             showOverlayTemporarily()
+            if (intent.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false)) {
+                playOnOpen(intent.getLongExtra(EXTRA_RESUME_MS, 0L))
+            }
             return
         }
         if (newUrl != videoUrl) {
@@ -614,6 +641,8 @@ class PlayerActivity : Activity() {
         loadingView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            // 明るいサムネイルの上でも「読み込み中/再接続中」が読めるよう暗く敷く
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
             addView(ProgressBar(this@PlayerActivity))
             loadingLabel = Ui.label(this@PlayerActivity, "読み込み中…", 15f).apply {
                 gravity = Gravity.CENTER
@@ -895,6 +924,7 @@ class PlayerActivity : Activity() {
             metaLabel.text = "${result.uploader} / ${result.streamLabel}" +
                 if (result.isLive) " / LIVE" else ""
             refreshSubscribeButton()
+            updateMediaMetadata(result)
             ThumbLoader.load(result.thumbnailUrl) { bitmap: Bitmap? ->
                 if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
             }
@@ -949,7 +979,10 @@ class PlayerActivity : Activity() {
         // 画面OFF継続用サービスは、前面にいる今のうちに開始しておく
         // (画面OFF後に開始しようとするとOSに止められることがあるため)
         if (audioOnlyMode || Store.backgroundAudio(this)) {
-            AudioService.start(this, videoDetail.title)
+            AudioService.start(
+                this, videoDetail.title, videoDetail.uploader,
+                playing = !pauseWhenReady,
+            )
         }
         // 引き継ぎに失敗した旧セッションのプレイヤーが残っていたら止めてから作る
         // (二重に音が鳴るのを防ぐ、0.6)
@@ -991,8 +1024,18 @@ class PlayerActivity : Activity() {
             )
             if (surfaceReady) exoPlayer.setVideoSurfaceView(surfaceView)
             exoPlayer.setMediaSource(buildMediaSource(videoDetail), resumeMs)
-            exoPlayer.playWhenReady = true
+            // 読み込み中に外部から一時停止されていたら止めたまま開始する (0.9)
+            exoPlayer.playWhenReady = !pauseWhenReady
+            if (pauseWhenReady) {
+                userPaused = true
+                DiagLog.log("media", "外部一時停止中のため止めたまま再生開始")
+            }
+            pauseWhenReady = false
+            mediaStopped = false
             exoPlayer.prepare()
+            TubeMediaSession.ensure(this, this)
+            updateMediaMetadata(videoDetail)
+            updateMediaState(force = true)
             handler.removeCallbacks(progressTicker)
             handler.post(progressTicker)
         } catch (e: Throwable) {
@@ -1140,6 +1183,7 @@ class PlayerActivity : Activity() {
                     updateProgress()
                 }
             }
+            updateMediaState(force = true)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -1149,6 +1193,7 @@ class PlayerActivity : Activity() {
                 showBuffering(false)
                 lastProgressAtMs = SystemClock.elapsedRealtime()
             }
+            updateMediaState(force = true)
         }
 
 
@@ -1378,11 +1423,25 @@ class PlayerActivity : Activity() {
 
     private fun showBuffering(show: Boolean, text: String? = null) {
         if (show) {
-            bufferingLabel.text = text ?: bufferingText()
+            // 復旧中の「再接続中… (n/m)」表示はbuffering通知で上書きしない
+            val label = text
+                ?: bufferingLabel.text.toString().takeIf { it.startsWith("再接続中") }
+                ?: bufferingText()
+            bufferingLabel.text = label
             bufferingLabel.visibility = View.VISIBLE
             bufferingLabel.bringToFront()
+            // bufferingLabelはメニュー内にあるため、メニュー自動非表示中は
+            // 見えない。中央の読み込み表示も出して待ちが分かるようにする (0.9)。
+            if (::loadingView.isInitialized) {
+                loadingLabel.text = label
+                loadingView.visibility = View.VISIBLE
+                loadingView.bringToFront()
+            }
         } else {
             bufferingLabel.visibility = View.GONE
+            if (::loadingView.isInitialized && prepared) {
+                loadingView.visibility = View.GONE
+            }
         }
     }
 
@@ -1442,13 +1501,16 @@ class PlayerActivity : Activity() {
                 }
                 p.play()
                 userPaused = false
+                pauseWhenReady = false
+                mediaStopped = false
                 if (audioOnlyMode || Store.backgroundAudio(this)) {
-                    detail?.let { AudioService.start(this, it.title) }
+                    detail?.let { AudioService.start(this, it.title, it.uploader) }
                 }
                 lastProgressAtMs = SystemClock.elapsedRealtime()
                 DiagLog.log("player", "再生再開 pos=${p.currentPosition}ms")
                 flashIcon("▶")
             }
+            updateMediaState(force = true)
         }.onFailure {
             DiagLog.log("player", "再生/停止例外 ${it.javaClass.simpleName}: ${it.message}")
         }
@@ -1500,6 +1562,8 @@ class PlayerActivity : Activity() {
                 resetRecovery("復旧成功")
                 syncSession()
             }
+            // 外部表示の位置更新 (内部で4秒に1回へ間引く、0.9)
+            updateMediaState()
             // 10秒ごとのハートビート (位置/長さ/先読み/状態) を診断ログへ
             heartbeatCount++
             if (heartbeatCount % 20 == 0) {
@@ -1558,6 +1622,10 @@ class PlayerActivity : Activity() {
     private fun showError(text: String, operation: String = "再生", detail: String? = null) {
         DiagLog.log("player", "エラー表示: $text")
         AudioService.stop(this)
+        TubeMediaSession.updateState(
+            PlaybackState.STATE_ERROR, lastKnownPositionMs, bufferedPositionMs,
+            0f, force = true, errorMessage = text,
+        )
         loadingView.visibility = View.GONE
         showBuffering(false)
         errorLabel.text = text
@@ -1812,6 +1880,7 @@ class PlayerActivity : Activity() {
         Store.setShuffle(this, next)
         PlayQueue.resetShuffleHistory()
         refreshShuffleRepeatButtons()
+        TubeMediaSession.refreshModes(this)
         DiagLog.log(
             "queue",
             "シャッフル切替 -> ${if (next) "ON" else "OFF"}" +
@@ -1830,6 +1899,7 @@ class PlayerActivity : Activity() {
         val next = Store.repeatMode(this).next()
         Store.setRepeatMode(this, next)
         refreshShuffleRepeatButtons()
+        TubeMediaSession.refreshModes(this)
         DiagLog.log(
             "queue",
             "リピート切替 -> ${next.label}" +
@@ -1951,7 +2021,7 @@ class PlayerActivity : Activity() {
             backgroundThumb.scaleType = ImageView.ScaleType.CENTER_CROP
             titleLabel.textSize = 18f
             DiagLog.log("music", "Musicモード表示")
-            AudioService.start(this, result.title)
+            AudioService.start(this, result.title, result.uploader)
         } else {
             surfaceView.visibility = View.VISIBLE
             backgroundThumb.alpha = 0.35f
@@ -2017,6 +2087,7 @@ class PlayerActivity : Activity() {
             AudioService.stop(this)
             flashIcon("⏹")
             showOverlayTemporarily()
+            updateMediaState(force = true)
             return
         }
         if (relatedItems.isEmpty()) {
@@ -2042,13 +2113,16 @@ class PlayerActivity : Activity() {
         val p = player ?: return
         completed = false
         userPaused = false
+        pauseWhenReady = false
+        mediaStopped = false
         runCatching {
             p.seekTo(0L)
             p.play()
         }
         if (audioOnlyMode || Store.backgroundAudio(this)) {
-            detail?.let { AudioService.start(this, it.title) }
+            detail?.let { AudioService.start(this, it.title, it.uploader) }
         }
+        updateMediaState(force = true)
         lastProgressAtMs = SystemClock.elapsedRealtime()
         DiagLog.log("queue", "同じ曲を最初から ($reason) index=${PlayQueue.index}")
         flashIcon("🔁")
@@ -2091,6 +2165,16 @@ class PlayerActivity : Activity() {
         titleLabel.text = item.title
         metaLabel.text = item.uploader
         refreshSubscribeButton()
+        pauseWhenReady = false
+        mediaStopped = false
+        TubeMediaSession.updateMetadata(
+            title = item.title,
+            artist = item.uploader,
+            durationMs = if (item.durationSec > 0) item.durationSec * 1000L else -1L,
+            mediaId = item.url,
+            artUrl = item.thumbnailUrl,
+        )
+        updateMediaState(force = true)
         ThumbLoader.load(item.thumbnailUrl) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
@@ -2167,6 +2251,232 @@ class PlayerActivity : Activity() {
             }
             .setNegativeButton("キャンセル", null)
             .show()
+    }
+
+    // ---- 0.9: 外部操作 (MediaSession経由。音声コマンド・メディアボタン) ----
+
+    /** 現在の再生状態をMediaSessionへ出す。位置更新は内部で間引く。 */
+    private fun updateMediaState(force: Boolean = false) {
+        val p = player
+        val state = when {
+            mediaStopped -> PlaybackState.STATE_STOPPED
+            p == null -> PlaybackState.STATE_BUFFERING
+            completed || playbackState == Player.STATE_ENDED ->
+                PlaybackState.STATE_PAUSED
+            runCatching { p.isPlaying }.getOrDefault(false) ->
+                PlaybackState.STATE_PLAYING
+            userPaused -> PlaybackState.STATE_PAUSED
+            playbackState == Player.STATE_BUFFERING ||
+                playbackState == Player.STATE_IDLE ->
+                PlaybackState.STATE_BUFFERING
+            runCatching { p.playWhenReady }.getOrDefault(false) ->
+                PlaybackState.STATE_BUFFERING
+            else -> PlaybackState.STATE_PAUSED
+        }
+        val positionMs = p?.let {
+            runCatching { it.currentPosition }.getOrDefault(lastKnownPositionMs)
+        } ?: lastKnownPositionMs
+        val bufferedMs = p?.let {
+            runCatching { it.bufferedPosition }.getOrDefault(bufferedPositionMs)
+        } ?: bufferedPositionMs
+        TubeMediaSession.updateState(
+            state, positionMs, bufferedMs,
+            if (state == PlaybackState.STATE_PLAYING) 1f else 0f,
+            force = force,
+        )
+    }
+
+    private fun updateMediaMetadata(videoDetail: VideoDetail) {
+        TubeMediaSession.updateMetadata(
+            title = videoDetail.title,
+            artist = videoDetail.uploader,
+            durationMs = if (videoDetail.durationSec > 0) {
+                videoDetail.durationSec * 1000L
+            } else -1L,
+            mediaId = videoUrl,
+            artUrl = videoDetail.thumbnailUrl,
+        )
+    }
+
+    /**
+     * 一覧タップで引き継いだプレイヤーを再生する (0.9)。
+     * 終了状態なら続き位置 (無ければ先頭) へ戻してから再生する。
+     * 一時停止状態ならその位置から再開する。
+     */
+    private fun playOnOpen(resumeMs: Long) {
+        val p = player ?: return
+        val ended = completed || playbackState == Player.STATE_ENDED
+        DiagLog.log(
+            "player",
+            "一覧タップで再生 playWhenReady=${p.playWhenReady} ended=$ended resume=${resumeMs}ms"
+        )
+        if (ended) {
+            val duration = runCatching { p.duration }.getOrDefault(-1L)
+            val target = when {
+                resumeMs <= 0L -> 0L
+                duration > 0 && resumeMs >= duration - 5_000L -> 0L
+                else -> resumeMs
+            }
+            runCatching { p.seekTo(target) }
+            completed = false
+            lastKnownPositionMs = target
+        }
+        mediaPlay()
+    }
+
+    /** 外部からの再生/再開。読み込み中なら開始時に再生する。 */
+    fun mediaPlay() {
+        pauseWhenReady = false
+        mediaStopped = false
+        userPaused = false
+        val p = player
+        if (p == null) {
+            updateMediaState(force = true)
+            return
+        }
+        runCatching {
+            if (playbackState == Player.STATE_ENDED || completed) {
+                p.seekTo(0L)
+                completed = false
+            }
+            p.play()
+        }.onFailure {
+            DiagLog.log("media", "再生失敗 ${it.javaClass.simpleName}: ${it.message}")
+        }
+        if (audioOnlyMode || Store.backgroundAudio(this)) {
+            detail?.let { d ->
+                if (AudioService.running) {
+                    AudioService.update(d.title, d.uploader, playing = true)
+                } else {
+                    AudioService.start(this, d.title, d.uploader)
+                }
+            }
+        }
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(progressTicker)
+        handler.post(progressTicker)
+        flashIcon("▶")
+        updateMediaState(force = true)
+    }
+
+    /**
+     * 外部からの一時停止。裏再生中はフォアグラウンドサービスを止めない
+     * (止めるとプロセスごと消えて、音声での再開ができなくなるため)。
+     * 通知だけ「一時停止中」に書き換える。
+     */
+    fun mediaPause() {
+        val p = player
+        if (p == null || (!prepared && playbackState != Player.STATE_BUFFERING)) {
+            pauseWhenReady = true
+        }
+        runCatching { p?.pause() }
+        userPaused = true
+        if (AudioService.running) {
+            detail?.let { AudioService.update(it.title, it.uploader, playing = false) }
+        }
+        flashIcon("⏸")
+        updateMediaState(force = true)
+    }
+
+    /** 外部からの停止。一時停止+サービス終了。セッション自体は残す。 */
+    fun mediaStop() {
+        pauseWhenReady = false
+        runCatching { player?.pause() }
+        userPaused = true
+        mediaStopped = true
+        AudioService.stop(this)
+        flashIcon("⏹")
+        updateMediaState(force = true)
+    }
+
+    fun mediaTogglePlayPause() {
+        val p = player
+        if (p != null && (runCatching { p.isPlaying || p.playWhenReady }
+                .getOrDefault(false)) && !userPaused
+        ) {
+            mediaPause()
+        } else {
+            mediaPlay()
+        }
+    }
+
+    /** 外部からの次へ。既存の次遷移 (キュー/関連動画) をそのまま使う。 */
+    fun mediaNext() {
+        mediaStopped = false
+        navigateNext("外部操作")
+    }
+
+    /** 外部からの前へ。既存の前遷移 (キュー履歴/戻り履歴) をそのまま使う。 */
+    fun mediaPrevious() {
+        mediaStopped = false
+        navigatePrevious("外部操作")
+    }
+
+    fun mediaSeekTo(positionMs: Long) {
+        val p = player ?: return
+        val target = positionMs.coerceAtLeast(0L)
+        runCatching { p.seekTo(target) }
+        lastKnownPositionMs = target
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+        updateMediaState(force = true)
+    }
+
+    fun mediaSeekBy(deltaMs: Long) {
+        val p = player ?: return
+        val current = runCatching { p.currentPosition }
+            .getOrDefault(lastKnownPositionMs)
+        val duration = runCatching { p.duration }.getOrDefault(-1L)
+        var target = (current + deltaMs).coerceAtLeast(0L)
+        if (duration > 0) target = target.coerceAtMost(duration)
+        mediaSeekTo(target)
+    }
+
+    /** 外部からのキュー選択。既存の動画切替経路を使う。 */
+    fun mediaSkipToQueueItem(index: Int) {
+        val item = PlayQueue.items.getOrNull(index) ?: run {
+            DiagLog.log("media", "キュー選択 index=$index は範囲外")
+            return
+        }
+        mediaStopped = false
+        if (index == PlayQueue.index) {
+            replayCurrent("外部操作: キュー選択")
+            return
+        }
+        PlayQueue.index = index
+        switchTo(item, "外部操作: キュー選択", pushBack = false)
+    }
+
+    /** 外部からのリピート指定。保存先はUIと同じStore、ボタン表示も追随する。 */
+    fun mediaSetRepeatMode(mode: RepeatMode) {
+        Store.setRepeatMode(this, mode)
+        refreshShuffleRepeatButtons()
+        TubeMediaSession.refreshModes(this)
+        DiagLog.log(
+            "queue",
+            "リピート外部指定 -> ${mode.label}" +
+                " キュー=${PlayQueue.name} index=${PlayQueue.index}/${PlayQueue.items.size}"
+        )
+    }
+
+    fun mediaCycleRepeatMode() {
+        mediaSetRepeatMode(Store.repeatMode(this).next())
+    }
+
+    /** 外部からのシャッフル指定。保存先はUIと同じStore。 */
+    fun mediaSetShuffle(enabled: Boolean) {
+        Store.setShuffle(this, enabled)
+        PlayQueue.resetShuffleHistory()
+        refreshShuffleRepeatButtons()
+        TubeMediaSession.refreshModes(this)
+        DiagLog.log(
+            "queue",
+            "シャッフル外部指定 -> ${if (enabled) "ON" else "OFF"}" +
+                " キュー=${PlayQueue.name} index=${PlayQueue.index}/${PlayQueue.items.size}"
+        )
+    }
+
+    fun mediaToggleShuffle() {
+        mediaSetShuffle(!Store.shuffle(this))
     }
 
     // ---- 0.6: 画面移行 (メイン⇔丸画面で再生継続) ----
@@ -2270,6 +2580,10 @@ class PlayerActivity : Activity() {
                 " 画質=${quality.label} audioOnly=$audioOnlyMode 関連=${relatedItems.size}件" +
                 " ${DiagLog.displayInfo(this)} (再バッファなし)"
         )
+        // MediaSessionは作り直さず、宛先と表示だけこの画面へ付け替える (0.9)
+        TubeMediaSession.ensure(this, this)
+        detail?.let { updateMediaMetadata(it) }
+        updateMediaState(force = true)
         return true
     }
 
@@ -2357,6 +2671,7 @@ class PlayerActivity : Activity() {
             super.onPause()
             return
         }
+        // (移行でない通常のonPauseは下で外部表示も更新する)
         syncSession()
         val p = player
         wasPlayingBeforePause = prepared && runCatching { p?.isPlaying == true }.getOrDefault(false)
@@ -2376,7 +2691,7 @@ class PlayerActivity : Activity() {
                 "music",
                 "画面OFF/裏でも音声継続 pos=${lastKnownPositionMs}ms audioOnly=$audioOnlyMode"
             )
-            detail?.let { AudioService.start(this, it.title) }
+            detail?.let { AudioService.start(this, it.title, it.uploader) }
             // 停滞検知と履歴保存のため進捗tickerは回し続ける
         } else {
             backgroundPlaying = false
@@ -2386,6 +2701,7 @@ class PlayerActivity : Activity() {
             }
             handler.removeCallbacks(progressTicker)
         }
+        updateMediaState(force = true)
         super.onPause()
     }
 
@@ -2429,6 +2745,8 @@ class PlayerActivity : Activity() {
             handler.post(progressTicker)
         }
         showOverlayTemporarily()
+        refreshShuffleRepeatButtons()
+        updateMediaState(force = true)
     }
 
     override fun onDestroy() {
@@ -2444,6 +2762,8 @@ class PlayerActivity : Activity() {
             saveHistoryNow(lastKnownPositionMs)
             AudioService.stop(this)
             if (AudioService.onStopRequest != null) AudioService.onStopRequest = null
+            // 画面移行 (handedOff) ではセッションを壊さない (0.9)
+            TubeMediaSession.releaseIfOwner(this)
             releasePlayer()
         }
         if (activeRef?.get() === this) activeRef = null

@@ -156,7 +156,7 @@ object Ui {
 
     /** 診断表示 (短く): アプリ版 / Extractor版 / displayId / 画面サイズ / density */
     fun diagnostics(activity: Activity): String =
-        "まるチューブ ${Versions.APP} / Extractor ${Versions.EXTRACTOR} / " +
+        "まるチューブ ${Versions.app(activity)} / Extractor ${Versions.EXTRACTOR} / " +
             DiagLog.displayInfo(activity)
 
     /**

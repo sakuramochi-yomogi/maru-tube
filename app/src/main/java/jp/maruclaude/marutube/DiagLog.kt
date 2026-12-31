@@ -26,10 +26,12 @@ object DiagLog {
     private const val MAX_LINES = 200
     private val lines = ArrayDeque<String>()
     private var file: File? = null
+    private var appContext: Context? = null
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.JAPAN)
 
     @Synchronized
     fun init(context: Context) {
+        appContext = context.applicationContext
         if (file != null) return
         val f = File(context.applicationContext.filesDir, FILE_NAME)
         file = f
@@ -93,7 +95,7 @@ object DiagLog {
     /** 「診断をコピー」の全文: 版・端末情報+直近ログ。 */
     fun report(activity: Activity? = null): String = buildString {
         appendLine("まるチューブ 診断報告")
-        appendLine("アプリ: ${Versions.APP} / Extractor ${Versions.EXTRACTOR}")
+        appendLine("アプリ: ${Versions.app(activity ?: appContext)} / Extractor ${Versions.EXTRACTOR}")
         appendLine(
             "端末: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE}" +
                 " (SDK ${Build.VERSION.SDK_INT})"

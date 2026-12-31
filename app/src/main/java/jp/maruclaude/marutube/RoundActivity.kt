@@ -371,12 +371,14 @@ class RoundActivity : Activity() {
             val next = !Store.shuffle(this@RoundActivity)
             Store.setShuffle(this@RoundActivity, next)
             PlayQueue.resetShuffleHistory()
+            TubeMediaSession.refreshModes(this@RoundActivity)
             DiagLog.log("round", "シャッフル切替 -> ${if (next) "ON" else "OFF"} (再生リスト選択)")
             refreshModeButtons()
         }
         repeatButton.setOnClickListener {
             val next = Store.repeatMode(this@RoundActivity).next()
             Store.setRepeatMode(this@RoundActivity, next)
+            TubeMediaSession.refreshModes(this@RoundActivity)
             DiagLog.log("round", "リピート切替 -> ${next.label} (再生リスト選択)")
             refreshModeButtons()
         }

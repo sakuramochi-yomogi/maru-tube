@@ -1,9 +1,30 @@
 package jp.maruclaude.marutube
 
-/** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
+import android.content.Context
+
+/**
+ * バージョン表示。アプリ版は固定文字列で持たず、APKのversionName
+ * (build-manual.shのVERSION_NAME) をPackageManagerから読む (0.9)。
+ * 固定文字列だと版上げ時の更新漏れで診断表示が古いままになるため。
+ * Extractorを上げる時は deps の jar と合わせてここも更新。
+ */
 object Versions {
-    const val APP = "0.7"
     const val EXTRACTOR = "v0.27.2"
+
+    @Volatile
+    private var cachedApp: String? = null
+
+    /** 実際のversionName。取得できなければ「不明」。 */
+    fun app(context: Context?): String {
+        cachedApp?.let { return it }
+        val name = context?.let {
+            runCatching {
+                it.packageManager.getPackageInfo(it.packageName, 0).versionName
+            }.getOrNull()
+        }?.takeIf { it.isNotBlank() } ?: return "不明"
+        cachedApp = name
+        return name
+    }
 }
 
 /** エラー表示用: summaryは画面表示、detailはコピー用の例外チェーン全文。 */

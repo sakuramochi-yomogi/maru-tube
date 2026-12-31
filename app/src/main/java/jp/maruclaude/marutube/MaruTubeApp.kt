@@ -7,7 +7,7 @@ class MaruTubeApp : Application() {
         super.onCreate()
         DiagLog.init(this)
         CrashLog.install(this)
-        DiagLog.log("app", "起動 v${Versions.APP} / Extractor ${Versions.EXTRACTOR}")
+        DiagLog.log("app", "起動 v${Versions.app(this)} / Extractor ${Versions.EXTRACTOR}")
         YouTubeRepository.init()
     }
 }

@@ -4,6 +4,8 @@
 # (エミュレータにdisplayId=2は無いのでフォールバック確認)→検索("test")→
 # 1件目タップ→再生画面到達までを自動操作する (0.3で診断/丸画面フェーズ追加)。
 # 0.4では診断ログ (logcatのMaruTubeDiag) にストリーム在庫が出るかも確認する。
+# 0.9では起動ログの版表示がAPKの版と一致するかと、MediaSessionが
+# dumpsys media_session に出るかも確認する。
 # 判定: publicsuffixes エラー / FATAL EXCEPTION / プロセス死亡 /
 #       再生画面に到達しない場合は失敗。
 # YouTube側要因 (bot判定等) の検索・再生失敗は、エラー表示が正しく
@@ -439,8 +441,69 @@ if [ "$OUTCOME" = "results" ]; then
     echo "player state after +6s: $(player_state artifacts/05-player.xml)"
   fi
 fi
+# --- 0.9: 履歴タップ→続きから再生の確認 ---
+# 再生フェーズで動画情報まで取れていれば履歴に1件入っているはず。
+# bot判定等で履歴が空なら警告のみ (YouTube側要因と切り分けられないため)。
+HISTORY_OUTCOME="skipped"
+if [ "$PLAY_OUTCOME" != "skipped" ]; then
+  adb shell input keyevent 4
+  sleep 2
+  adb shell am start -n "$PKG/.MainActivity"
+  sleep 4
+  dump_ui "06-main.xml"
+  dismiss_anr artifacts/06-main.xml || true
+  HIST_POS=$(center_of artifacts/06-main.xml "履歴・続きから")
+  if [ -n "$HIST_POS" ]; then
+    adb shell input tap $HIST_POS
+    sleep 3
+    dump_ui "06-history.xml"
+    shot "06-history.png"
+    if grep -q "履歴 0件\|履歴はまだありません" artifacts/06-history.xml; then
+      HISTORY_OUTCOME="empty"
+      echo "::warning::history is empty (video info may have been blocked)"
+    else
+      POS=$(first_result_pos artifacts/06-history.xml)
+      if [ -n "$POS" ]; then
+        echo "tapping first history item at $POS"
+        adb shell input tap $POS
+        HISTORY_OUTCOME="timeout"
+        for i in $(seq 1 6); do
+          sleep 10
+          dump_ui "06-history-player.xml"
+          STATE=$(player_state artifacts/06-history-player.xml)
+          echo "waiting for history playback... ($i) state=$STATE"
+          case "$STATE" in
+            playing:*) HISTORY_OUTCOME="playing"; break ;;
+            player-error) HISTORY_OUTCOME="player-error"; break ;;
+            loading|player) HISTORY_OUTCOME="player-reached" ;;
+          esac
+        done
+        shot "06-history-player.png"
+      fi
+    fi
+  else
+    echo "::warning::history button not found after playback phase"
+  fi
+fi
+echo "=== history outcome: $HISTORY_OUTCOME ==="
+
 adb logcat -d > artifacts/logcat.txt 2>/dev/null || true
 grep "MaruTubeDiag" artifacts/logcat.txt > artifacts/diag-logcat.txt 2>/dev/null || true
+
+# --- 0.9: 版表示 (実バージョン) とMediaSessionの確認 ---
+APK_VERSION=$(basename "$APK" | sed -E 's/maru-tube-(.*)\.apk/\1/')
+echo "APK version: $APK_VERSION"
+VERSION_OK=0
+if grep -q "起動 v$APK_VERSION" artifacts/diag-logcat.txt; then VERSION_OK=1; fi
+echo "startup log version matches APK: $VERSION_OK"
+grep -o "起動 v[^ ]*" artifacts/diag-logcat.txt | head -1 || true
+# プレイヤー画面に到達していればMediaSessionが作られているはず。
+# dumpsys media_session に自パッケージのセッションが出るか見る。
+adb shell dumpsys media_session > artifacts/media-session.txt 2>/dev/null || true
+MEDIA_SESSION_OK=0
+if grep -q "$PKG" artifacts/media-session.txt; then MEDIA_SESSION_OK=1; fi
+echo "media session present in dumpsys: $MEDIA_SESSION_OK"
+grep -i -A3 -B3 "$PKG" artifacts/media-session.txt | head -30 || true
 echo "=== stream inventory in diagnostics ==="
 grep -E "ストリーム在庫|在庫\[|選択方式=" artifacts/diag-logcat.txt || echo "(no stream inventory log)"
 echo "=== playback outcome: $PLAY_OUTCOME (time=$PLAY_TIME) ==="
@@ -465,9 +528,29 @@ if [ "${UI05_OK:-0}" != "1" ]; then
   echo "::error::0.5 UI (履歴/再生リスト/画質) missing on main screen"
   FAIL=1
 fi
+if [ "${VERSION_OK:-0}" != "1" ]; then
+  echo "::error::startup log version does not match APK version $APK_VERSION"
+  FAIL=1
+fi
+if [ "$PLAY_OUTCOME" != "skipped" ] && [ "${MEDIA_SESSION_OK:-0}" != "1" ]; then
+  echo "::error::media session not found in dumpsys media_session"
+  FAIL=1
+fi
 if [ "$PLAY_OUTCOME" != "skipped" ] && [ "${PLAYER_UI_OK:-0}" != "1" ]; then
   echo "::error::player controls (音声のみ/画質/シャッフル/SeekBar) missing"
   FAIL=1
+fi
+if [ "$HISTORY_OUTCOME" != "skipped" ] && [ "$HISTORY_OUTCOME" != "empty" ]; then
+  if grep -q "続きから再生" artifacts/diag-logcat.txt; then
+    echo "history tap reached player (続きから再生 log confirmed)"
+  else
+    echo "::error::history tap did not reach player (no 続きから再生 in diag log)"
+    FAIL=1
+  fi
+  case "$HISTORY_OUTCOME" in
+    playing) echo "history playback confirmed" ;;
+    *) echo "::warning::history playback outcome=$HISTORY_OUTCOME (may be emulator/YouTube-side factor)" ;;
+  esac
 fi
 case "$ROUND_OUTCOME" in
   fallback-status|round-opened|launched-status)

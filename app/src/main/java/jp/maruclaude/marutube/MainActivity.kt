@@ -399,6 +399,7 @@ class MainActivity : Activity() {
                 Store.setShuffle(this@MainActivity, next)
                 PlayQueue.resetShuffleHistory()
                 refreshPlaylistModeButtons()
+                TubeMediaSession.refreshModes(this@MainActivity)
                 DiagLog.log("main", "シャッフル切替 -> ${if (next) "ON" else "OFF"} (再生リスト画面)")
                 setStatus(if (next) "シャッフル再生ON: ランダムな順で再生します" else "順番再生に戻しました")
             }
@@ -410,6 +411,7 @@ class MainActivity : Activity() {
                 val next = Store.repeatMode(this@MainActivity).next()
                 Store.setRepeatMode(this@MainActivity, next)
                 refreshPlaylistModeButtons()
+                TubeMediaSession.refreshModes(this@MainActivity)
                 DiagLog.log("main", "リピート切替 -> ${next.label} (再生リスト画面)")
                 setStatus("リピート: ${next.label}")
             }
@@ -627,6 +629,9 @@ class MainActivity : Activity() {
         url: String, title: String?, thumbnailUrl: String?, resumeMs: Long = 0L,
     ) {
         DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)} resume=${resumeMs}ms")
+        // 既存プレイヤーの終了待ち等で開くまで間がある場合も、タップが
+        // 効いたことが分かるよう先に表示する (0.9)
+        setStatus("再生を開いています…")
         val tapMs = android.os.SystemClock.elapsedRealtime()
         // 同じ動画が再生中 (丸画面・裏再生含む) なら、作り直さず継続して開く (0.6)
         if (PlayerActivity.hasContinuable(url)) {
@@ -639,6 +644,8 @@ class MainActivity : Activity() {
                     putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
                     putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
                     putExtra(PlayerActivity.EXTRA_CONTINUE, true)
+                    // 一覧タップは再生の意思表示。一時停止/終了状態でも再生する (0.9)
+                    putExtra(PlayerActivity.EXTRA_PLAY_ON_OPEN, true)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }
                 val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)

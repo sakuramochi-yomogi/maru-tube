@@ -42,7 +42,7 @@ object CrashLog {
         val text = buildString {
             appendLine("まるチューブ クラッシュ記録")
             appendLine("日時: $time")
-            appendLine("アプリ: ${Versions.APP} / Extractor ${Versions.EXTRACTOR}")
+            appendLine("アプリ: ${Versions.app(context)} / Extractor ${Versions.EXTRACTOR}")
             appendLine("画面: $currentScreen")
             appendLine("スレッド: ${thread.name}")
             appendLine("例外: ${throwable.javaClass.name}: ${throwable.message}")
