@@ -2,7 +2,9 @@ package jp.maruclaude.marutube
 
 import android.app.Activity
 import android.app.ActivityOptions
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -126,5 +128,37 @@ object RoundLaunch {
             DiagLog.log("round", "setLaunchWindowingMode反射失敗: ${it.javaClass.simpleName}")
         }
         return options
+    }
+}
+
+/**
+ * まるチャーム連携 (0.8): 相手アプリの丸画面を明示Intentで開く。
+ * 共有するのは宛名 (パッケージ名+画面名) だけ。コードやデータは混ぜない。
+ * 相手が入っていない端末では入口ボタン自体を出さない。
+ */
+object CharmLink {
+    private const val CHARM_PACKAGE = "jp.maruclaude.charm"
+    private const val CHARM_ROUND_ACTIVITY = "jp.maruclaude.charm.RoundCharmActivity"
+
+    fun isInstalled(context: Context): Boolean = runCatching {
+        context.packageManager.getPackageInfo(CHARM_PACKAGE, 0)
+        true
+    }.getOrDefault(false)
+
+    /** チャーム丸画面を開く。失敗しても再生や履歴には影響させない。 */
+    fun open(context: Context) {
+        val intent = Intent().apply {
+            component = ComponentName(CHARM_PACKAGE, CHARM_ROUND_ACTIVITY)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        DiagLog.log("link", "チャーム丸画面を開く")
+        runCatching { context.startActivity(intent, RoundLaunch.options().toBundle()) }
+            .onFailure {
+                DiagLog.log("link", "丸画面指定で開けず通常起動 ${it.javaClass.simpleName}")
+                runCatching { context.startActivity(intent) }
+                    .onFailure { e ->
+                        DiagLog.log("link", "チャームを開けなかった ${e.javaClass.simpleName}")
+                    }
+            }
     }
 }

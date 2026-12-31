@@ -8,10 +8,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 > 非公式クライアントです。ライセンスは GPL-3.0-or-later (`LICENSE` 参照)。
 > NewPipeExtractor (GPL-3.0-or-later) を利用しています。
 >
-> 最新APK: [`releases/maru-tube-0.7.apk`](releases/maru-tube-0.7.apk)
+> 最新APK: [`releases/maru-tube-0.8.apk`](releases/maru-tube-0.8.apk)
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.7 (チャンネル登録・再生リスト編集・検索履歴)
+- 現在の版: 0.8 (まるチャーム連携: 呼び出し受け口・チャームに戻る・音の優先権)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
 ## できること (0.1〜)
@@ -118,14 +118,22 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   (音楽のみ設定も復元)、長押しで個別削除・全削除。丸画面の音声検索も
   履歴に入る。
 
+- まるチャーム連携 (0.8): 別アプリ「まるチャーム」から明示Intentで
+  丸画面を呼び出せる。extras は `query` (検索ワード、200文字まで) /
+  `mode` (`video`|`music`、musicは音楽のみ検索+音声のみ再生) /
+  `autoplay` (trueで検索結果1件目をすぐ再生) / `source` (診断用)。
+  丸画面ホームとプレイヤーに「チャームに戻る」ボタンを追加
+  (まるチャームが入っていない端末では出ない)。コードは共有せず、
+  Intentの宛名と項目名という約束だけを共有する (ライセンス分離)。
+
 ## 制限 (正直なところ)
 
 - 再生エンジンは Media3 ExoPlayer 1.11.2 + `SurfaceView` (media3-uiは未使用)。
   一体型/分離型/DASH/HLSに対応。0.4実機では720p分離型で停滞なく再生できたが、
   初回403が出たため0.4.1でUA合わせと即再取得を入れた (実効は実機確認待ち)。
   SABR等で直接URLが返らない動画はDASH/HLSフォールバックになる。
-- オーディオフォーカスは未申請 (まるチャームとの競合対策は合体時に検討)。
-  まるチャームの音声と重なる可能性がある。
+- 音の優先権 (オーディオフォーカス) に従う (0.8): 通話などが始まると
+  自動で一時停止し、終わると自動再開する想定 (実機確認待ち)。
 - 年齢制限・地域制限・bot判定 (reCAPTCHA/429) の動画は再生できない場合がある。
 - YouTube側の変更で検索・再生が突然壊れることがある。その場合は通常
   NewPipeExtractor の版を上げて再ビルドすれば直る (版は `Model.kt` の `Versions` と

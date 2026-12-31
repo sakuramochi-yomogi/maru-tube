@@ -38,6 +38,12 @@ class RoundActivity : Activity() {
 
     companion object {
         const val EXTRA_QUERY = "query"
+        /** まるチャーム連携 (0.8): "video" / "music"。省略時は従来通り。 */
+        const val EXTRA_MODE = "mode"
+        /** まるチャーム連携 (0.8): trueなら検索結果の1件目をすぐ再生。 */
+        const val EXTRA_AUTOPLAY = "autoplay"
+        /** まるチャーム連携 (0.8): 呼び出し元 (診断用)。 */
+        const val EXTRA_SOURCE = "source"
         private const val REQUEST_RECORD_AUDIO = 1001
     }
 
@@ -75,10 +81,7 @@ class RoundActivity : Activity() {
         Ui.fullscreen(this)
         // 実際にどのdisplay・サイズで開いたかを記録 (丸画面に映ったかの判定材料)
         DiagLog.log("round", "RoundActivity onCreate ${DiagLog.displayInfo(this)}")
-        val query = intent?.getStringExtra(EXTRA_QUERY)
-        if (!query.isNullOrBlank()) {
-            doSearch(query)
-        } else {
+        if (!handleLinkIntent(intent)) {
             showHome()
         }
     }
@@ -87,8 +90,25 @@ class RoundActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         DiagLog.log("round", "RoundActivity onNewIntent ${DiagLog.displayInfo(this)}")
-        val query = intent.getStringExtra(EXTRA_QUERY)
-        if (!query.isNullOrBlank()) doSearch(query)
+        handleLinkIntent(intent)
+    }
+
+    /**
+     * まるチャーム連携 (0.8) の受け口。検索ワードがあれば検索し、
+     * autoplay=trueなら1件目をすぐ再生する (mode=musicは音声のみ)。
+     * ワードは200文字まで、modeは video/music 以外を無視する。
+     * @return 検索を始めたらtrue (ホーム表示が不要)
+     */
+    private fun handleLinkIntent(intent: Intent?): Boolean {
+        val query = intent?.getStringExtra(EXTRA_QUERY)?.trim()?.take(200)
+        if (query.isNullOrBlank()) return false
+        val mode = intent.getStringExtra(EXTRA_MODE)
+            ?.takeIf { it == "video" || it == "music" }
+        val autoplay = intent.getBooleanExtra(EXTRA_AUTOPLAY, false)
+        val source = intent.getStringExtra(EXTRA_SOURCE)?.take(32)
+        DiagLog.log("link", "連携検索 source=$source mode=$mode autoplay=$autoplay")
+        doSearch(query, mode, autoplay)
+        return true
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -210,8 +230,17 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
         })
+        // まるチャーム連携 (0.8): 相手が入っている端末だけ「チャームに戻る」を出す
+        if (CharmLink.isInstalled(this)) {
+            column.addView(Ui.button(this, "チャームに戻る").apply {
+                setOnClickListener { CharmLink.open(this@RoundActivity) }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+            })
+        }
         column.addView(Ui.diagLine(this).apply {
-            setPadding(0, Ui.dp(this@RoundActivity, 14f), 0, 0)
+            setPadding(0, Ui.dp(this@RoundActivity, 10f), 0, 0)
         })
         container.addView(column)
     }
@@ -269,17 +298,37 @@ class RoundActivity : Activity() {
         container.addView(column)
     }
 
-    private fun doSearch(query: String) {
+    private fun doSearch(
+        query: String,
+        mode: String? = null,
+        autoplay: Boolean = false,
+    ) {
         lastQuery = query
-        val musicOnly = Store.musicSearchOnly(this)
+        // 連携でmodeが明示されたらそれを優先し、無ければ従来の音楽のみ設定に従う
+        val musicOnly = when (mode) {
+            "music" -> true
+            "video" -> false
+            else -> Store.musicSearchOnly(this)
+        }
         showLoading("検索中\n$query" + if (musicOnly) "\n(音楽のみ)" else "")
         YouTubeRepository.search(query, musicOnly) { items, error, _ ->
             if (isFinishing || isDestroyed) return@search
             if (error != null) {
-                showError(error.summary, "音声/丸画面検索: $query", error.detail) { doSearch(query) }
+                showError(error.summary, "音声/丸画面検索: $query", error.detail) {
+                    doSearch(query, mode, autoplay)
+                }
             } else {
                 Store.addSearchHistory(this, query, musicOnly)
-                showCarousel(items)
+                val first = items.firstOrNull()
+                if (autoplay && first != null) {
+                    // まるチャーム連携 (0.8): 1件目をすぐ再生。
+                    // musicは音声のみ再生の既存経路 (画質=AUDIO) を使う。
+                    DiagLog.log("link", "autoplay 1件目を再生 mode=$mode")
+                    playItem(first, items, "検索結果", 0L, audioOnly = mode == "music")
+                } else {
+                    if (autoplay) DiagLog.log("link", "autoplayだが検索結果が空")
+                    showCarousel(items)
+                }
             }
         }
     }
@@ -368,6 +417,61 @@ class RoundActivity : Activity() {
         container.addView(column)
     }
 
+    /**
+     * カルーセル選択・連携autoplay共通の再生開始 (0.8で切り出し)。
+     * audioOnly=trueなら音声のみ再生 (連携mode=music)。
+     */
+    private fun playItem(
+        item: VideoItem,
+        items: List<VideoItem>,
+        queueName: String,
+        resumeMs: Long,
+        audioOnly: Boolean,
+    ) {
+        PlayQueue.set(queueName, items, items.indexOf(item).coerceAtLeast(0))
+        val tapMs = android.os.SystemClock.elapsedRealtime()
+        val intent = Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_URL, item.url)
+            putExtra(PlayerActivity.EXTRA_TITLE, item.title)
+            putExtra(PlayerActivity.EXTRA_THUMBNAIL, item.thumbnailUrl)
+            putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
+            if (audioOnly) putExtra(PlayerActivity.EXTRA_AUDIO_ONLY, true)
+            putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val onRound = runCatching { display?.displayId }.getOrNull() ==
+            RoundLaunch.ROUND_DISPLAY_ID
+        DiagLog.log("round", "カルーセルから再生 onRound=$onRound")
+        // 同じ動画が再生中 (メイン画面・裏再生含む) なら継続して開く (0.6)
+        if (PlayerActivity.hasContinuable(item.url)) {
+            DiagLog.log("round", "再生中の動画を継続して丸画面で開く")
+            intent.putExtra(PlayerActivity.EXTRA_CONTINUE, true)
+            runCatching {
+                if (onRound) startActivity(intent, RoundLaunch.options().toBundle())
+                else startActivity(intent)
+            }.onFailure {
+                DiagLog.log("round", "継続起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+                runCatching { startActivity(intent) }
+            }
+            return
+        }
+        // 既存プレイヤー (別display含む) を終了させてから開く。
+        // 残したまま開くとbounds崩れ・二重取得の原因になった (0.5実機)。
+        PlayerActivity.finishExistingThen {
+            runCatching {
+                if (onRound) {
+                    runCatching { startActivity(intent, RoundLaunch.options().toBundle()) }
+                        .onFailure {
+                            DiagLog.log("round", "プレイヤー丸画面起動失敗 ${it.javaClass.simpleName} -> 通常起動")
+                            startActivity(intent)
+                        }
+                } else {
+                    startActivity(intent)
+                }
+            }
+        }
+    }
+
     private fun showCarousel(
         items: List<VideoItem>,
         queueName: String = "検索結果",
@@ -380,47 +484,7 @@ class RoundActivity : Activity() {
                 onSelect(item)
                 return@CarouselView
             }
-            PlayQueue.set(queueName, items, items.indexOf(item).coerceAtLeast(0))
-            val tapMs = android.os.SystemClock.elapsedRealtime()
-            val intent = Intent(this, PlayerActivity::class.java).apply {
-                putExtra(PlayerActivity.EXTRA_URL, item.url)
-                putExtra(PlayerActivity.EXTRA_TITLE, item.title)
-                putExtra(PlayerActivity.EXTRA_THUMBNAIL, item.thumbnailUrl)
-                putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeFor(item))
-                putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            }
-            val onRound = runCatching { display?.displayId }.getOrNull() ==
-                RoundLaunch.ROUND_DISPLAY_ID
-            DiagLog.log("round", "カルーセルから再生 onRound=$onRound")
-            // 同じ動画が再生中 (メイン画面・裏再生含む) なら継続して開く (0.6)
-            if (PlayerActivity.hasContinuable(item.url)) {
-                DiagLog.log("round", "再生中の動画を継続して丸画面で開く")
-                intent.putExtra(PlayerActivity.EXTRA_CONTINUE, true)
-                runCatching {
-                    if (onRound) startActivity(intent, RoundLaunch.options().toBundle())
-                    else startActivity(intent)
-                }.onFailure {
-                    DiagLog.log("round", "継続起動失敗 ${it.javaClass.simpleName} -> 通常起動")
-                    runCatching { startActivity(intent) }
-                }
-                return@CarouselView
-            }
-            // 既存プレイヤー (別display含む) を終了させてから開く。
-            // 残したまま開くとbounds崩れ・二重取得の原因になった (0.5実機)。
-            PlayerActivity.finishExistingThen {
-                runCatching {
-                    if (onRound) {
-                        runCatching { startActivity(intent, RoundLaunch.options().toBundle()) }
-                            .onFailure {
-                                DiagLog.log("round", "プレイヤー丸画面起動失敗 ${it.javaClass.simpleName} -> 通常起動")
-                                startActivity(intent)
-                            }
-                    } else {
-                        startActivity(intent)
-                    }
-                }
-            }
+            playItem(item, items, queueName, resumeFor(item), audioOnly = false)
         }
         carousel = carouselView
         container.addView(

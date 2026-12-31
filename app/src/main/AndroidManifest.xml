@@ -16,6 +16,8 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <!-- まるチャーム連携 (0.8): 相手が入っているか確認するため -->
+        <package android:name="jp.maruclaude.charm" />
     </queries>
 
     <application

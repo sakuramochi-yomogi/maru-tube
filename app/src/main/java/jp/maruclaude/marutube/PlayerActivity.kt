@@ -66,6 +66,8 @@ class PlayerActivity : Activity() {
         const val EXTRA_TAP_MS = "tap_ms"
         /** 既存プレイヤーを引き継いで継続再生する (0.6 画面移行)。 */
         const val EXTRA_CONTINUE = "continue_playback"
+        /** まるチャーム連携 (0.8): 音声のみで再生開始する (mode=music)。 */
+        const val EXTRA_AUDIO_ONLY = "audio_only"
 
         /**
          * 再生セッション (0.6): ExoPlayerインスタンスと再生状態をActivityの外に保持し、
@@ -230,6 +232,7 @@ class PlayerActivity : Activity() {
     private var addListButton: android.widget.Button? = null
     /** チャンネル登録/解除 (0.7)。 */
     private var subscribeButton: android.widget.Button? = null
+    private var charmButton: android.widget.Button? = null
     private var diagLineView: TextView? = null
     /** 下部コントロールバー (0.6.2): 時間/シークバー/ボタンを1か所にまとめる。 */
     private lateinit var bottomControls: LinearLayout
@@ -262,6 +265,11 @@ class PlayerActivity : Activity() {
         initialResumeMs = intent?.getLongExtra(EXTRA_RESUME_MS, 0L) ?: 0L
         tapAtMs = intent?.getLongExtra(EXTRA_TAP_MS, 0L) ?: 0L
         quality = Store.quality(this)
+        // 連携mode=music: この再生だけ音声のみにする (保存済み画質設定は変えない)
+        if (intent?.getBooleanExtra(EXTRA_AUDIO_ONLY, false) == true) {
+            quality = Quality.AUDIO
+            DiagLog.log("link", "音声のみで再生開始 (連携mode=music)")
+        }
         lastVideoQuality = if (quality == Quality.AUDIO) Quality.P720 else quality
         fillMode = Store.fillMode(this)
         volumeKeys = VolumeLongPress(
@@ -492,6 +500,13 @@ class PlayerActivity : Activity() {
         }
         subscribeButton?.contentDescription = "チャンネル登録"
         refreshSubscribeButton()
+        // まるチャーム連携 (0.8): 相手が入っている端末だけ「チャームに戻る」
+        if (CharmLink.isInstalled(this)) {
+            charmButton = Ui.button(this, "チャームに戻る").apply {
+                setOnClickListener { CharmLink.open(this@PlayerActivity) }
+            }
+            charmButton?.contentDescription = "チャームに戻る"
+        }
         // 音声のみ⇔動画の一発切替 (0.5.2)。画質ボタンの循環連打は不要。
         audioToggleButton = Ui.button(this, "").apply {
             setOnClickListener { toggleAudioOnly() }
@@ -1004,9 +1019,9 @@ class PlayerActivity : Activity() {
             .build()
         return ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
-            // まるチャームとの競合対策 (オーディオフォーカス) は合体時に検討するため、
-            // 現時点では自動取得させない (0.3までの挙動を維持)。
-            .setAudioAttributes(audioAttributes, false)
+            // 音の優先権に従う (0.8 まる連携): 通話などが始まると自動で
+            // 一時停止し、終わると自動再開する。電話着信等にも同じく譲る。
+            .setAudioAttributes(audioAttributes, true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -1618,6 +1633,7 @@ class PlayerActivity : Activity() {
                     buttonRowA to listOf(
                         backButton, audioToggleButton, shuffleButton,
                         repeatButton, qualityButton, addListButton, subscribeButton,
+                        charmButton,
                     ),
                     buttonRowB to emptyList(),
                 )
@@ -1626,7 +1642,7 @@ class PlayerActivity : Activity() {
                     buttonRowA to listOf(
                         audioToggleButton, shuffleButton, repeatButton, subscribeButton,
                     ),
-                    buttonRowB to listOf(qualityButton, backButton, addListButton),
+                    buttonRowB to listOf(qualityButton, backButton, addListButton, charmButton),
                 )
             }
             for ((row, buttons) in rows) {
@@ -1651,7 +1667,7 @@ class PlayerActivity : Activity() {
         val alpha = if (round) 0.92f else 1f
         listOf(
             qualityButton, backButton, addListButton,
-            audioToggleButton, shuffleButton, repeatButton, subscribeButton,
+            audioToggleButton, shuffleButton, repeatButton, subscribeButton, charmButton,
         ).forEach { button ->
             button ?: return@forEach
             button.alpha = alpha
@@ -1667,6 +1683,7 @@ class PlayerActivity : Activity() {
             }
         }
         backButton?.text = if (round) "⌂" else "⌂ 戻る"
+        charmButton?.text = if (round) "チャーム" else "チャームに戻る"
         addListButton?.text = if (round) "＋" else "＋リスト"
         refreshQualityButton()
         refreshAudioToggleButton()
