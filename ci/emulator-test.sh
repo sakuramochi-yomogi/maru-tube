@@ -31,6 +31,17 @@ if [ -f "$ROUND_KT" ]; then
     echo "::error::history carousel resumeFor wiring check failed"
     exit 1
   fi
+  # 0.9.2: 連携autoplayで「検索中」画面のまま再生すると、プレイヤーから
+  # 戻ったときに古い検索中画面が残る。再発防止として、autoplay再生前に
+  # 戻り先カルーセルを用意していることをソースで確認する
+  # (エミュレータでは連携Intent経路の実操作が不安定なため)。
+  if grep -q "戻り先カルーセル用意済み" "$ROUND_KT" && \
+     grep -q "showCarousel(items, audioOnly = mode == \"music\")" "$ROUND_KT"; then
+    echo "autoplay return carousel wiring OK (static check)"
+  else
+    echo "::error::autoplay return carousel wiring check failed"
+    exit 1
+  fi
 fi
 
 dump_ui() {

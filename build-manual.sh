@@ -21,8 +21,8 @@ else
 fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 WORK="app/build/manual"
-VERSION_NAME="0.9.1"
-VERSION_CODE="17"
+VERSION_NAME="0.9.2"
+VERSION_CODE="18"
 OUT="app/build/outputs/apk/maru-tube-${VERSION_NAME}.apk"
 PKG="jp.maruclaude.marutube"
 DEPS="deps"

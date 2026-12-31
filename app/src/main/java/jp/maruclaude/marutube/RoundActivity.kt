@@ -323,7 +323,13 @@ class RoundActivity : Activity() {
                 if (autoplay && first != null) {
                     // まるチャーム連携 (0.8): 1件目をすぐ再生。
                     // musicは音声のみ再生の既存経路 (画質=AUDIO) を使う。
-                    DiagLog.log("link", "autoplay 1件目を再生 mode=$mode")
+                    // 0.9.2: 再生前に検索結果カルーセルを用意しておく。
+                    // 以前は「検索中」画面のままプレイヤーを開いていたため、
+                    // 音量下長押しで一覧へ戻ると古い検索中画面が残って
+                    // 動かなかった (実機報告)。戻り先の一覧を先に作る。
+                    // カルーセルからのタップ再生も同じ音声のみ設定を引き継ぐ。
+                    showCarousel(items, audioOnly = mode == "music")
+                    DiagLog.log("link", "autoplay 1件目を再生 mode=$mode (戻り先カルーセル用意済み)")
                     playItem(first, items, "検索結果", 0L, audioOnly = mode == "music")
                 } else {
                     if (autoplay) DiagLog.log("link", "autoplayだが検索結果が空")
@@ -490,20 +496,26 @@ class RoundActivity : Activity() {
         items: List<VideoItem>,
         queueName: String = "検索結果",
         resumeFor: (VideoItem) -> Long = { 0L },
-    ) = showCarouselInternal(items, queueName, resumeFor, onSelect = null)
+        // 0.9.2: 連携autoplay (mode=music) の戻り先では、カルーセルから
+        // タップ再生しても音声のみのままにするため引き継げるようにした。
+        audioOnly: Boolean = false,
+    ) = showCarouselInternal(items, queueName, resumeFor, onSelect = null, audioOnly = audioOnly)
 
     /** 選択専用カルーセル (登録チャンネル等)。タップでは再生せず onSelect を呼ぶ。 */
     private fun showCarouselSelect(
         items: List<VideoItem>,
         queueName: String,
         onSelect: (VideoItem) -> Unit,
-    ) = showCarouselInternal(items, queueName, resumeFor = { 0L }, onSelect = onSelect)
+    ) = showCarouselInternal(
+        items, queueName, resumeFor = { 0L }, onSelect = onSelect, audioOnly = false
+    )
 
     private fun showCarouselInternal(
         items: List<VideoItem>,
         queueName: String,
         resumeFor: (VideoItem) -> Long,
         onSelect: ((VideoItem) -> Unit)?,
+        audioOnly: Boolean,
     ) {
         container.removeAllViews()
         val carouselView = CarouselView(this, items) { item ->
@@ -511,7 +523,7 @@ class RoundActivity : Activity() {
                 onSelect(item)
                 return@CarouselView
             }
-            playItem(item, items, queueName, resumeFor(item), audioOnly = false)
+            playItem(item, items, queueName, resumeFor(item), audioOnly = audioOnly)
         }
         carousel = carouselView
         container.addView(
