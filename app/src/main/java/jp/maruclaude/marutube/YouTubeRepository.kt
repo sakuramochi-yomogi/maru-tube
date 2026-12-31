@@ -27,6 +27,10 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.channel.ChannelInfo
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
+import org.schabi.newpipe.extractor.linkhandler.ListLinkHandler
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.search.SearchExtractor
@@ -404,7 +408,207 @@ object YouTubeRepository {
         isLive = item.streamType == StreamType.LIVE_STREAM ||
             item.streamType == StreamType.AUDIO_LIVE_STREAM,
         isShort = item.isShortFormContent,
+        uploaderUrl = item.uploaderUrl?.takeIf { it.isNotBlank() },
+        uploadedAtMs = runCatching { item.uploadDate?.instant?.toEpochMilli() ?: 0L }
+            .getOrDefault(0L),
     )
+
+    // ---- チャンネル (0.7) ----
+
+    /** チャンネル動画一覧セッション (追加読み込み用)。 */
+    private class ChannelSession(
+        val channelUrl: String,
+        val tabHandler: ListLinkHandler,
+        var nextPage: Page?,
+        var pageCount: Int = 1,
+    )
+
+    @Volatile
+    private var channelSession: ChannelSession? = null
+
+    /**
+     * チャンネルの動画一覧を取得する (0.7)。動画タブ (無ければ曲タブ) を使う。
+     * name/avatarは登録情報の更新用。hasNext=trueなら channelVideosMore で続きが取れる。
+     */
+    fun channelVideos(
+        channelUrl: String,
+        callback: (
+            name: String?, avatarUrl: String?, items: List<VideoItem>,
+            error: AppError?, hasNext: Boolean,
+        ) -> Unit,
+    ) {
+        DiagLog.log("channel", "動画一覧取得開始 host=${DiagLog.hostOf(channelUrl)}")
+        executor.execute {
+            val result = runCatching { channelVideosBlocking(channelUrl) }
+            result.fold(
+                onSuccess = {
+                    DiagLog.log(
+                        "channel",
+                        "動画一覧取得成功 ${it.third.size}件 次ページ=${if (it.fifth) "有" else "無"}"
+                    )
+                },
+                onFailure = {
+                    DiagLog.log("channel", "動画一覧取得失敗 ${it.javaClass.simpleName}: ${it.message}")
+                },
+            )
+            mainHandler.post {
+                result.fold(
+                    onSuccess = { callback(it.first, it.second, it.third, null, it.fifth) },
+                    onFailure = { callback(null, null, emptyList(), describeError(it), false) },
+                )
+            }
+        }
+    }
+
+    /** チャンネル動画一覧の続きを取得する (0.7)。 */
+    fun channelVideosMore(
+        channelUrl: String,
+        callback: (items: List<VideoItem>, error: AppError?, hasNext: Boolean) -> Unit,
+    ) {
+        val session = channelSession
+        if (session == null || session.channelUrl != channelUrl || session.nextPage == null) {
+            DiagLog.log("channel", "追加読み込み不可 (セッション不一致または次ページ無し)")
+            mainHandler.post { callback(emptyList(), null, false) }
+            return
+        }
+        DiagLog.log("channel", "追加読み込み開始 (${session.pageCount + 1}ページ目)")
+        executor.execute {
+            val result = runCatching {
+                val page = session.nextPage ?: return@runCatching emptyList<VideoItem>() to false
+                val resultPage = ChannelTabInfo.getMoreItems(
+                    ServiceList.YouTube, session.tabHandler, page,
+                )
+                val items = resultPage.items.filterIsInstance<StreamInfoItem>()
+                    .map { toVideoItem(it) }
+                if (items.isEmpty()) {
+                    resultPage.errors.firstOrNull()?.let { throw it }
+                }
+                session.pageCount++
+                session.nextPage = if (resultPage.hasNextPage()) resultPage.nextPage else null
+                items to (session.nextPage != null)
+            }
+            result.fold(
+                onSuccess = {
+                    DiagLog.log(
+                        "channel",
+                        "追加読み込み成功 +${it.first.size}件 (${session.pageCount}ページ目)" +
+                            " 次ページ=${if (it.second) "有" else "無"}"
+                    )
+                },
+                onFailure = {
+                    DiagLog.log(
+                        "channel",
+                        "追加読み込み失敗 ${it.javaClass.simpleName}: ${it.message}"
+                    )
+                },
+            )
+            mainHandler.post {
+                result.fold(
+                    onSuccess = { callback(it.first, null, it.second) },
+                    onFailure = { callback(emptyList(), describeError(it), session.nextPage != null) },
+                )
+            }
+        }
+    }
+
+    private data class ChannelResult(
+        val first: String?,
+        val second: String?,
+        val third: List<VideoItem>,
+        val fourth: Unit = Unit,
+        val fifth: Boolean,
+    )
+
+    private fun channelVideosBlocking(channelUrl: String): ChannelResult {
+        init()
+        val info = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
+        val handler = pickChannelTab(info)
+            ?: throw ExtractionException("チャンネルの動画タブが見つかりませんでした")
+        val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, handler)
+        val items = tabInfo.relatedItems.filterIsInstance<StreamInfoItem>()
+            .map { toVideoItem(it) }
+        if (items.isEmpty()) {
+            tabInfo.errors.firstOrNull()?.let { throw it }
+        }
+        val nextPage = if (tabInfo.hasNextPage()) tabInfo.nextPage else null
+        channelSession = ChannelSession(channelUrl, handler, nextPage)
+        return ChannelResult(
+            info.name,
+            pickThumbnail(info.avatars.map { it.url to it.width }),
+            items,
+            Unit,
+            nextPage != null,
+        )
+    }
+
+    /** 動画タブ優先、無ければ曲タブ、それも無ければ先頭タブ。 */
+    private fun pickChannelTab(info: ChannelInfo): ListLinkHandler? {
+        val tabs = runCatching { info.tabs }.getOrDefault(emptyList())
+        fun hasFilter(tab: ListLinkHandler, filter: String) =
+            runCatching { tab.contentFilters?.contains(filter) == true }.getOrDefault(false)
+        return tabs.firstOrNull { hasFilter(it, ChannelTabs.VIDEOS) }
+            ?: tabs.firstOrNull { hasFilter(it, ChannelTabs.TRACKS) }
+            ?: tabs.firstOrNull()
+    }
+
+    /**
+     * 登録チャンネルの新着まとめ (0.7)。各チャンネルの最新数件を並列取得し、
+     * 投稿日時の新しい順に並べる。失敗したチャンネルは飛ばす。
+     * 取得に時間がかかるため登録数が多い場合は先頭30チャンネルまで。
+     */
+    fun latestFromChannels(
+        channels: List<ChannelSub>,
+        callback: (items: List<VideoItem>, error: AppError?, okChannels: Int) -> Unit,
+    ) {
+        val targets = channels.take(30)
+        DiagLog.log("channel", "新着まとめ取得開始 登録=${channels.size}件 対象=${targets.size}件")
+        executor.execute {
+            val futures = targets.map { channel ->
+                executor.submit<List<VideoItem>> {
+                    runCatching {
+                        init()
+                        val info = ChannelInfo.getInfo(ServiceList.YouTube, channel.url)
+                        val handler = pickChannelTab(info) ?: return@runCatching emptyList()
+                        val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, handler)
+                        tabInfo.relatedItems.filterIsInstance<StreamInfoItem>()
+                            .take(5).map { toVideoItem(it) }
+                    }.getOrElse {
+                        DiagLog.log(
+                            "channel",
+                            "新着取得失敗 ${channel.name} ${it.javaClass.simpleName}"
+                        )
+                        emptyList()
+                    }
+                }
+            }
+            var okChannels = 0
+            val merged = mutableListOf<VideoItem>()
+            for (future in futures) {
+                val items = runCatching {
+                    future.get(60, TimeUnit.SECONDS)
+                }.getOrDefault(emptyList())
+                if (items.isNotEmpty()) okChannels++
+                merged.addAll(items)
+            }
+            val sorted = merged.distinctBy { it.url }
+                .sortedByDescending { it.uploadedAtMs }
+            DiagLog.log(
+                "channel",
+                "新着まとめ取得完了 ${sorted.size}件 (成功${okChannels}/${targets.size}チャンネル)"
+            )
+            mainHandler.post {
+                if (sorted.isEmpty() && targets.isNotEmpty()) {
+                    callback(
+                        emptyList(),
+                        AppError("新着を取得できませんでした。時間を置いて再試行してください", ""),
+                        okChannels,
+                    )
+                } else {
+                    callback(sorted, null, okChannels)
+                }
+            }
+        }
+    }
 
     private fun searchBlocking(
         query: String,
@@ -499,6 +703,12 @@ object YouTubeRepository {
             streamItag = streamItag,
             audioItag = audioItag,
             related = emptyList(),
+            uploaderUrl = runCatching { extractor.uploaderUrl }.getOrNull()
+                ?.takeIf { it.isNotBlank() },
+            uploaderAvatarUrl = pickThumbnail(
+                runCatching { extractor.uploaderAvatars }.getOrDefault(emptyList())
+                    .map { it.url to it.width }
+            ),
         ) to extractor
 
         if (isLive && !hlsUrl.isNullOrBlank()) {

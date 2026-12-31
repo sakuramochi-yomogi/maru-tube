@@ -40,6 +40,21 @@ data class HistoryEntry(
     val updatedAt: Long,
 )
 
+/** 登録チャンネル (0.7、ログインなし・端末内保存)。 */
+data class ChannelSub(
+    val url: String,
+    val name: String,
+    val avatarUrl: String?,
+    val addedAt: Long,
+)
+
+/** 検索履歴1件 (0.7)。音楽のみ検索かどうかも保持する。 */
+data class SearchHistoryEntry(
+    val query: String,
+    val musicOnly: Boolean,
+    val at: Long,
+)
+
 /** 自作再生リスト。 */
 data class Playlist(
     val id: String,
@@ -61,6 +76,9 @@ object Store {
     private const val KEY_REPEAT = "repeat_mode"
     private const val KEY_HISTORY = "history"
     private const val KEY_PLAYLISTS = "playlists"
+    private const val KEY_CHANNELS = "channel_subscriptions"
+    private const val KEY_SEARCH_HISTORY = "search_history"
+    private const val SEARCH_HISTORY_MAX = 30
     private const val HISTORY_MAX = 50
 
     private fun prefs(context: Context) =
@@ -237,6 +255,150 @@ object Store {
         DiagLog.log("store", "リストから削除")
     }
 
+    /** リスト名を変更する (0.7)。空名は無視。 */
+    fun renamePlaylist(context: Context, id: String, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val lists = playlists(context).map {
+            if (it.id == id) Playlist(it.id, trimmed, it.items) else it
+        }
+        writePlaylists(context, lists)
+        DiagLog.log("store", "リスト名変更")
+    }
+
+    /**
+     * リスト内動画を上下へ移動する (0.7)。delta=-1で上、+1で下。
+     * 移動できたら新しいindex、できなければ元のindexを返す。
+     */
+    fun movePlaylistItem(context: Context, id: String, index: Int, delta: Int): Int {
+        val lists = playlists(context)
+        val target = lists.firstOrNull { it.id == id } ?: return index
+        val to = index + delta
+        if (index !in target.items.indices || to !in target.items.indices) return index
+        val item = target.items.removeAt(index)
+        target.items.add(to, item)
+        writePlaylists(context, lists)
+        DiagLog.log("store", "リスト並べ替え index=$index->$to/${target.items.size}")
+        return to
+    }
+
+    // ---- 登録チャンネル (0.7) ----
+
+    fun channels(context: Context): List<ChannelSub> {
+        val raw = prefs(context).getString(KEY_CHANNELS, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { i ->
+                val o = array.optJSONObject(i) ?: return@mapNotNull null
+                val url = o.optString("url")
+                if (url.isBlank()) return@mapNotNull null
+                ChannelSub(
+                    url,
+                    o.optString("name").ifBlank { "(名前なし)" },
+                    o.optString("avatar").ifBlank { null },
+                    o.optLong("at"),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun isSubscribed(context: Context, channelUrl: String?): Boolean =
+        !channelUrl.isNullOrBlank() && channels(context).any { it.url == channelUrl }
+
+    /** 登録できたらtrue、既に登録済みならfalse。 */
+    fun subscribe(context: Context, channel: ChannelSub): Boolean {
+        if (channel.url.isBlank()) return false
+        val current = channels(context)
+        if (current.any { it.url == channel.url }) return false
+        writeChannels(context, current + channel)
+        DiagLog.log("store", "チャンネル登録 ${channel.name} 登録数=${current.size + 1}")
+        return true
+    }
+
+    fun unsubscribe(context: Context, channelUrl: String) {
+        val current = channels(context)
+        val removed = current.firstOrNull { it.url == channelUrl }
+        writeChannels(context, current.filter { it.url != channelUrl })
+        DiagLog.log("store", "チャンネル登録解除 ${removed?.name ?: ""} 登録数=${current.size - 1}")
+    }
+
+    /** 登録名・アイコンを最新情報で更新する (チャンネル取得成功時)。 */
+    fun refreshChannelInfo(context: Context, url: String, name: String, avatarUrl: String?) {
+        val current = channels(context)
+        if (current.none { it.url == url }) return
+        writeChannels(context, current.map {
+            if (it.url == url) it.copy(
+                name = name.ifBlank { it.name },
+                avatarUrl = avatarUrl ?: it.avatarUrl,
+            ) else it
+        })
+    }
+
+    private fun writeChannels(context: Context, channels: List<ChannelSub>) {
+        val array = JSONArray()
+        for (c in channels) {
+            array.put(JSONObject().apply {
+                put("url", c.url)
+                put("name", c.name)
+                put("avatar", c.avatarUrl ?: "")
+                put("at", c.addedAt)
+            })
+        }
+        prefs(context).edit().putString(KEY_CHANNELS, array.toString()).apply()
+    }
+
+    // ---- 検索履歴 (0.7) ----
+
+    fun searchHistory(context: Context): List<SearchHistoryEntry> {
+        val raw = prefs(context).getString(KEY_SEARCH_HISTORY, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { i ->
+                val o = array.optJSONObject(i) ?: return@mapNotNull null
+                val q = o.optString("q")
+                if (q.isBlank()) return@mapNotNull null
+                SearchHistoryEntry(q, o.optBoolean("music"), o.optLong("at"))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** キーワードを履歴の先頭へ。同じキーワード+音楽のみ区分は重複させない。 */
+    fun addSearchHistory(context: Context, query: String, musicOnly: Boolean) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        val entries = searchHistory(context)
+            .filter { !(it.query == q && it.musicOnly == musicOnly) }
+            .toMutableList()
+        entries.add(0, SearchHistoryEntry(q, musicOnly, System.currentTimeMillis()))
+        writeSearchHistory(context, entries.take(SEARCH_HISTORY_MAX))
+        DiagLog.log("store", "検索履歴追加 件数=${minOf(entries.size, SEARCH_HISTORY_MAX)}")
+    }
+
+    fun removeSearchHistory(context: Context, query: String, musicOnly: Boolean) {
+        writeSearchHistory(
+            context,
+            searchHistory(context).filter { !(it.query == query && it.musicOnly == musicOnly) },
+        )
+        DiagLog.log("store", "検索履歴削除")
+    }
+
+    fun clearSearchHistory(context: Context) {
+        prefs(context).edit().remove(KEY_SEARCH_HISTORY).apply()
+        DiagLog.log("store", "検索履歴全削除")
+    }
+
+    private fun writeSearchHistory(context: Context, entries: List<SearchHistoryEntry>) {
+        val array = JSONArray()
+        for (e in entries) {
+            array.put(JSONObject().apply {
+                put("q", e.query)
+                put("music", e.musicOnly)
+                put("at", e.at)
+            })
+        }
+        prefs(context).edit().putString(KEY_SEARCH_HISTORY, array.toString()).apply()
+    }
+
     // ---- JSON変換 ----
 
     private fun itemToJson(item: VideoItem): JSONObject = JSONObject().apply {
@@ -247,6 +409,8 @@ object Store {
         put("thumb", item.thumbnailUrl ?: "")
         put("live", item.isLive)
         put("short", item.isShort)
+        put("uploaderUrl", item.uploaderUrl ?: "")
+        put("uploadedAt", item.uploadedAtMs)
     }
 
     private fun itemFromJson(o: JSONObject): VideoItem? {
@@ -260,6 +424,8 @@ object Store {
             thumbnailUrl = o.optString("thumb").ifBlank { null },
             isLive = o.optBoolean("live"),
             isShort = o.optBoolean("short"),
+            uploaderUrl = o.optString("uploaderUrl").ifBlank { null },
+            uploadedAtMs = o.optLong("uploadedAt"),
         )
     }
 }

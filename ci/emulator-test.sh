@@ -136,7 +136,7 @@ echo "diagnostics copy button present: $DIAG_OK"
 
 # --- 0.5/0.6 UI存在確認: 履歴/再生リストは常時表示、画質等は設定折りたたみ内 ---
 UI05_OK=1
-for label in "履歴・続きから" "再生リスト" "⚙ 設定"; do
+for label in "履歴・続きから" "再生リスト" "⚙ 設定" "登録"; do
   if grep -q "$label" artifacts/01-launch.xml; then
     echo "main UI present: $label"
   else
@@ -204,6 +204,52 @@ if [ -n "$LIST_POS" ]; then
   done
 else
   echo "::error::playlist button not found"
+  UI05_OK=0
+fi
+
+# 登録チャンネル画面と検索履歴画面の表示確認 (0.7)
+CHAN_POS=$(center_of artifacts/01f-playlists.xml "登録")
+if [ -n "$CHAN_POS" ]; then
+  adb shell input tap $CHAN_POS
+  sleep 3
+  dump_ui "01g-channels.xml"
+  shot "01g-channels.png"
+  if grep -q "登録チャンネル" artifacts/01g-channels.xml; then
+    echo "channel subscriptions UI present"
+  else
+    echo "::error::channel subscriptions UI missing"
+    UI05_OK=0
+  fi
+else
+  echo "::error::channel subscriptions button not found"
+  UI05_OK=0
+fi
+# 検索履歴ボタン (content-desc=検索履歴) を押して履歴画面を確認
+HISTORY_BTN_POS=$(python3 - artifacts/01g-channels.xml <<'PYEOF'
+import re, sys
+xml = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for node in re.findall(r"<node[^>]*>", xml):
+    if 'content-desc="検索履歴"' in node:
+        m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            print(f"{(x1 + x2) // 2} {(y1 + y2) // 2}")
+        break
+PYEOF
+)
+if [ -n "$HISTORY_BTN_POS" ]; then
+  adb shell input tap $HISTORY_BTN_POS
+  sleep 3
+  dump_ui "01h-search-history.xml"
+  shot "01h-search-history.png"
+  if grep -q "検索履歴" artifacts/01h-search-history.xml; then
+    echo "search history UI present"
+  else
+    echo "::error::search history UI missing"
+    UI05_OK=0
+  fi
+else
+  echo "::error::search history button not found"
   UI05_OK=0
 fi
 
@@ -393,7 +439,7 @@ echo "=== playback outcome: $PLAY_OUTCOME (time=$PLAY_TIME) ==="
 grep -o 'text="[^"]*"' artifacts/04-player.xml 2>/dev/null | head -20 || true
 # 0.6.2: プレイヤー下部コントロールバー (音声のみ/画質/シャッフル/シークバー) の存在確認
 PLAYER_UI_OK=1
-for label in "音声のみ" "画質:" "シャッフル" "android.widget.SeekBar"; do
+for label in "音声のみ" "画質:" "シャッフル" "チャンネル登録" "android.widget.SeekBar"; do
   if grep -q "$label" artifacts/04-player.xml artifacts/05-player.xml 2>/dev/null; then
     echo "player controls present: $label"
   else

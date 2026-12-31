@@ -44,8 +44,11 @@ class MainActivity : Activity() {
     private lateinit var loadMoreButton: android.widget.Button
     private lateinit var settingsSection: LinearLayout
 
-    // 0.5: リスト表示モード
-    private enum class Mode { SEARCH, HISTORY, PLAYLISTS, PLAYLIST_ITEMS }
+    // 0.5: リスト表示モード (0.7で登録チャンネル/チャンネル動画/新着/検索履歴を追加)
+    private enum class Mode {
+        SEARCH, HISTORY, PLAYLISTS, PLAYLIST_ITEMS,
+        CHANNELS, CHANNEL_VIDEOS, LATEST, SEARCH_HISTORY,
+    }
     private var mode = Mode.SEARCH
     private var historyEntries: List<HistoryEntry> = emptyList()
     private var playlists: List<Playlist> = emptyList()
@@ -56,6 +59,13 @@ class MainActivity : Activity() {
     private var playlistModeRow: LinearLayout? = null
     private var shuffleButton: android.widget.Button? = null
     private var repeatButton: android.widget.Button? = null
+    // 0.7: 登録チャンネル/検索履歴
+    private var channelSubs: List<ChannelSub> = emptyList()
+    private var currentChannel: ChannelSub? = null
+    private var channelHasNext: Boolean = false
+    private var searchHistoryEntries: List<SearchHistoryEntry> = emptyList()
+    private var musicSearchButtonRef: android.widget.Button? = null
+    private var latestButton: android.widget.Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +86,9 @@ class MainActivity : Activity() {
             Mode.HISTORY -> showHistory()
             Mode.PLAYLISTS -> showPlaylists()
             Mode.PLAYLIST_ITEMS -> currentPlaylist?.let { showPlaylistItems(it.id) }
-            Mode.SEARCH -> {}
+            Mode.CHANNELS -> showChannels()
+            Mode.SEARCH_HISTORY -> showSearchHistory()
+            Mode.SEARCH, Mode.CHANNEL_VIDEOS, Mode.LATEST -> {}
         }
     }
 
@@ -188,6 +200,14 @@ class MainActivity : Activity() {
         }
         searchRow.addView(searchInput)
         searchRow.addView(searchButton)
+        // 検索履歴 (0.7)
+        searchRow.addView(Ui.button(this, "🕘").apply {
+            contentDescription = "検索履歴"
+            setOnClickListener { showSearchHistory() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = Ui.dp(this@MainActivity, 6f) }
+        })
         root.addView(searchRow)
 
         // 音楽のみ検索 + 丸画面 (横並びでコンパクトに)
@@ -196,6 +216,7 @@ class MainActivity : Activity() {
             setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
         }
         val musicSearchButton = Ui.button(this, "").apply {
+            musicSearchButtonRef = this
             fun refresh() {
                 text = "🎵 音楽のみ: " +
                     if (Store.musicSearchOnly(this@MainActivity)) "ON" else "OFF"
@@ -233,7 +254,18 @@ class MainActivity : Activity() {
         modeRow.addView(modeButton("検索結果") { showSearchResults() })
         modeRow.addView(modeButton("履歴・続きから") { showHistory() })
         modeRow.addView(modeButton("再生リスト") { showPlaylists() })
+        modeRow.addView(modeButton("登録") { showChannels() })
         root.addView(modeRow)
+
+        // 新着まとめ (0.7)。登録チャンネル表示中だけ出す。
+        latestButton = Ui.button(this, "🆕 登録チャンネルの新着まとめ", accent = true).apply {
+            visibility = View.GONE
+            setOnClickListener { showLatest() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        root.addView(latestButton)
 
         // 設定の折りたたみ (0.6): URL・画質・音声継続・通知・診断表示はここ
         val settingsToggle = Ui.button(this, "⚙ 設定").apply {
@@ -440,7 +472,8 @@ class MainActivity : Activity() {
                     view: AbsListView?, firstVisibleItem: Int,
                     visibleItemCount: Int, totalItemCount: Int,
                 ) {
-                    if (mode == Mode.SEARCH && searchHasNext && !loadingMore &&
+                    if (((mode == Mode.SEARCH && searchHasNext) ||
+                            (mode == Mode.CHANNEL_VIDEOS && channelHasNext)) && !loadingMore &&
                         totalItemCount > 0 &&
                         firstVisibleItem + visibleItemCount >= totalItemCount - 5
                     ) {
@@ -478,8 +511,10 @@ class MainActivity : Activity() {
             if (error != null) {
                 setError("検索: $query", "検索に失敗: ${error.summary}", error.detail)
             } else {
+                Store.addSearchHistory(this, query, musicOnly)
                 mode = Mode.SEARCH
                 refreshPlaylistModeButtons()
+                refreshLatestButton()
                 items = results.toMutableList()
                 searchHasNext = hasNext
                 resultAdapter.notifyDataSetChanged()
@@ -489,9 +524,14 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 検索結果の追加読み込み (0.6)。スクロール末尾と「もっと見る」から。 */
+    /** 検索結果/チャンネル動画の追加読み込み。スクロール末尾と「もっと見る」から。 */
     private fun loadMoreResults(reason: String) {
-        if (mode != Mode.SEARCH || loadingMore || !searchHasNext || lastQuery.isEmpty()) return
+        if (loadingMore) return
+        if (mode == Mode.CHANNEL_VIDEOS) {
+            loadMoreChannelVideos(reason)
+            return
+        }
+        if (mode != Mode.SEARCH || !searchHasNext || lastQuery.isEmpty()) return
         loadingMore = true
         refreshLoadMoreFooter()
         DiagLog.log("main", "追加読み込み開始 ($reason) 現在${items.size}件")
@@ -522,8 +562,13 @@ class MainActivity : Activity() {
 
     private fun refreshLoadMoreFooter() {
         if (!::loadMoreButton.isInitialized) return
+        val hasNext = when (mode) {
+            Mode.SEARCH -> searchHasNext
+            Mode.CHANNEL_VIDEOS -> channelHasNext
+            else -> false
+        }
         loadMoreButton.visibility =
-            if (mode == Mode.SEARCH && (searchHasNext || loadingMore)) View.VISIBLE else View.GONE
+            if (hasNext || loadingMore) View.VISIBLE else View.GONE
         loadMoreButton.text = if (loadingMore) "読み込み中…" else "もっと見る (現在${items.size}件)"
         loadMoreButton.isEnabled = !loadingMore
     }
@@ -661,7 +706,17 @@ class MainActivity : Activity() {
 
     // ---- 0.5: 履歴・再生リスト表示 ----
 
+    private fun refreshLatestButton() {
+        latestButton?.visibility =
+            if (mode == Mode.CHANNELS && Store.channels(this).isNotEmpty()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+    }
+
     private fun refreshPlaylistModeButtons() {
+        refreshLatestButton()
         shuffleButton?.text = "🔀 シャッフル: " +
             if (Store.shuffle(this)) "ON" else "OFF"
         repeatButton?.text = "🔁 リピート: ${Store.repeatMode(this).label}"
@@ -724,6 +779,148 @@ class MainActivity : Activity() {
         DiagLog.log("main", "リスト表示 件数=${list.items.size}")
     }
 
+    // ---- 0.7: 登録チャンネル・新着・検索履歴 ----
+
+    private fun showChannels() {
+        mode = Mode.CHANNELS
+        refreshPlaylistModeButtons()
+        channelSubs = Store.channels(this)
+        items = channelSubs.map {
+            VideoItem(it.url, "🔔 ${it.name}", "登録チャンネル", -1, it.avatarUrl)
+        }.toMutableList()
+        resultAdapter.notifyDataSetChanged()
+        refreshLoadMoreFooter()
+        setStatus(
+            if (channelSubs.isEmpty()) {
+                "登録チャンネルはまだありません。検索結果やプレイヤーから登録できます"
+            } else {
+                "登録チャンネル ${channelSubs.size}件 (タップで動画一覧、長押しで解除)"
+            }
+        )
+        DiagLog.log("main", "登録チャンネル一覧 ${channelSubs.size}件")
+    }
+
+    private fun showChannelVideos(channel: ChannelSub) {
+        currentChannel = channel
+        progress.visibility = View.VISIBLE
+        setStatus("${channel.name} の動画を読み込み中…")
+        YouTubeRepository.channelVideos(channel.url) { name, avatar, videos, error, hasNext ->
+            progress.visibility = View.GONE
+            if (error != null) {
+                setError("チャンネル動画: ${channel.name}", "取得に失敗: ${error.summary}", error.detail)
+                return@channelVideos
+            }
+            if (!name.isNullOrBlank()) {
+                Store.refreshChannelInfo(this, channel.url, name, avatar)
+            }
+            mode = Mode.CHANNEL_VIDEOS
+            refreshPlaylistModeButtons()
+            items = videos.toMutableList()
+            channelHasNext = hasNext
+            resultAdapter.notifyDataSetChanged()
+            refreshLoadMoreFooter()
+            setStatus("${name ?: channel.name} ${videos.size}件 (タップで再生)")
+        }
+    }
+
+    private fun loadMoreChannelVideos(reason: String) {
+        val channel = currentChannel ?: return
+        if (!channelHasNext || loadingMore) return
+        loadingMore = true
+        refreshLoadMoreFooter()
+        DiagLog.log("main", "チャンネル追加読み込み開始 ($reason) 現在${items.size}件")
+        YouTubeRepository.channelVideosMore(channel.url) { more, error, hasNext ->
+            loadingMore = false
+            if (error != null) {
+                channelHasNext = hasNext
+                refreshLoadMoreFooter()
+                setError("チャンネル動画の追加読み込み", "追加読み込みに失敗: ${error.summary}", error.detail)
+                return@channelVideosMore
+            }
+            val known = items.map { it.url }.toHashSet()
+            val added = more.filter { known.add(it.url) }
+            items.addAll(added)
+            channelHasNext = hasNext && added.isNotEmpty()
+            resultAdapter.notifyDataSetChanged()
+            refreshLoadMoreFooter()
+            DiagLog.log(
+                "main",
+                "チャンネル追加読み込み完了 +${added.size}件 合計${items.size}件" +
+                    " 次ページ=${if (channelHasNext) "有" else "無"}"
+            )
+            setStatus("${channel.name} ${items.size}件 (タップで再生)")
+        }
+    }
+
+    private fun showLatest() {
+        val channels = Store.channels(this)
+        if (channels.isEmpty()) {
+            setStatus("登録チャンネルがありません")
+            return
+        }
+        progress.visibility = View.VISIBLE
+        setStatus("登録チャンネルの新着を集めています (${channels.size}件)…")
+        YouTubeRepository.latestFromChannels(channels) { latest, error, okChannels ->
+            progress.visibility = View.GONE
+            if (error != null) {
+                setError("新着まとめ", error.summary, error.detail)
+                return@latestFromChannels
+            }
+            mode = Mode.LATEST
+            refreshPlaylistModeButtons()
+            items = latest.toMutableList()
+            resultAdapter.notifyDataSetChanged()
+            refreshLoadMoreFooter()
+            setStatus("新着まとめ ${latest.size}件 (成功${okChannels}/${channels.size}チャンネル、タップで再生)")
+        }
+    }
+
+    private fun showSearchHistory() {
+        mode = Mode.SEARCH_HISTORY
+        refreshPlaylistModeButtons()
+        searchHistoryEntries = Store.searchHistory(this)
+        items = searchHistoryEntries.map {
+            VideoItem(
+                "",
+                (if (it.musicOnly) "🎵 " else "🔍 ") + it.query,
+                if (it.musicOnly) "音楽のみ検索" else "通常検索",
+                -1,
+                null,
+            )
+        }.toMutableList()
+        resultAdapter.notifyDataSetChanged()
+        refreshLoadMoreFooter()
+        setStatus(
+            if (searchHistoryEntries.isEmpty()) "検索履歴はまだありません"
+            else "検索履歴 ${searchHistoryEntries.size}件 (タップで再検索、長押しで削除)"
+        )
+        DiagLog.log("main", "検索履歴表示 ${searchHistoryEntries.size}件")
+    }
+
+    /** 検索結果・履歴などからチャンネル登録/解除する (0.7)。 */
+    private fun toggleSubscribe(item: VideoItem) {
+        val channelUrl = item.uploaderUrl
+        if (channelUrl.isNullOrBlank()) {
+            Toast.makeText(this, "チャンネル情報が無い動画です", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Store.isSubscribed(this, channelUrl)) {
+            Store.unsubscribe(this, channelUrl)
+            Toast.makeText(this, "「${item.uploader}」の登録を解除しました", Toast.LENGTH_SHORT).show()
+        } else {
+            Store.subscribe(
+                this,
+                ChannelSub(channelUrl, item.uploader, null, System.currentTimeMillis()),
+            )
+            Toast.makeText(this, "「${item.uploader}」を登録しました", Toast.LENGTH_SHORT).show()
+        }
+        if (mode == Mode.CHANNELS) showChannels()
+    }
+
+    private fun subscribeLabel(item: VideoItem): String =
+        if (Store.isSubscribed(this, item.uploaderUrl)) "チャンネル登録を解除"
+        else "チャンネル登録"
+
     private fun onListItemClick(position: Int) {
         when (mode) {
             Mode.SEARCH -> {
@@ -746,39 +943,88 @@ class MainActivity : Activity() {
                 PlayQueue.set(currentPlaylist?.name ?: "再生リスト", items, position)
                 openPlayer(item.url, item.title, item.thumbnailUrl)
             }
+            Mode.CHANNELS -> {
+                val channel = channelSubs.getOrNull(position) ?: return
+                showChannelVideos(channel)
+            }
+            Mode.CHANNEL_VIDEOS -> {
+                val item = items.getOrNull(position) ?: return
+                PlayQueue.set(currentChannel?.name ?: "チャンネル", items, position)
+                openPlayer(item.url, item.title, item.thumbnailUrl)
+            }
+            Mode.LATEST -> {
+                val item = items.getOrNull(position) ?: return
+                PlayQueue.set("新着まとめ", items, position)
+                openPlayer(item.url, item.title, item.thumbnailUrl)
+            }
+            Mode.SEARCH_HISTORY -> {
+                val entry = searchHistoryEntries.getOrNull(position) ?: return
+                Store.setMusicSearchOnly(this, entry.musicOnly)
+                musicSearchButtonRef?.text = "🎵 音楽のみ: " +
+                    if (entry.musicOnly) "ON" else "OFF"
+                searchInput.setText(entry.query)
+                doSearch()
+            }
         }
     }
 
     private fun onListItemLongClick(position: Int) {
         when (mode) {
-            Mode.SEARCH, Mode.PLAYLIST_ITEMS -> {
+            Mode.SEARCH, Mode.CHANNEL_VIDEOS, Mode.LATEST -> {
                 val item = items.getOrNull(position) ?: return
-                if (mode == Mode.PLAYLIST_ITEMS) {
-                    AlertDialog.Builder(this)
-                        .setTitle(item.title)
-                        .setItems(arrayOf("再生リストに追加", "このリストから削除")) { _, which ->
-                            if (which == 0) showAddToPlaylistDialog(item)
-                            else {
-                                currentPlaylist?.let {
-                                    Store.removeFromPlaylist(this, it.id, item.url)
-                                    showPlaylistItems(it.id)
-                                }
+                AlertDialog.Builder(this)
+                    .setTitle(item.title)
+                    .setItems(arrayOf("再生リストに追加", subscribeLabel(item))) { _, which ->
+                        if (which == 0) showAddToPlaylistDialog(item)
+                        else toggleSubscribe(item)
+                    }
+                    .show()
+            }
+            Mode.PLAYLIST_ITEMS -> {
+                val item = items.getOrNull(position) ?: return
+                val list = currentPlaylist ?: return
+                AlertDialog.Builder(this)
+                    .setTitle(item.title)
+                    .setItems(
+                        arrayOf(
+                            "上へ移動", "下へ移動", "再生リストに追加",
+                            "このリストから削除", subscribeLabel(item),
+                        )
+                    ) { _, which ->
+                        when (which) {
+                            0 -> {
+                                Store.movePlaylistItem(this, list.id, position, -1)
+                                showPlaylistItems(list.id)
                             }
+                            1 -> {
+                                Store.movePlaylistItem(this, list.id, position, +1)
+                                showPlaylistItems(list.id)
+                            }
+                            2 -> showAddToPlaylistDialog(item)
+                            3 -> {
+                                Store.removeFromPlaylist(this, list.id, item.url)
+                                showPlaylistItems(list.id)
+                            }
+                            4 -> toggleSubscribe(item)
                         }
-                        .show()
-                } else {
-                    showAddToPlaylistDialog(item)
-                }
+                    }
+                    .show()
             }
             Mode.HISTORY -> {
                 val entry = historyEntries.getOrNull(position) ?: return
                 AlertDialog.Builder(this)
                     .setTitle(entry.item.title)
-                    .setItems(arrayOf("履歴から削除", "履歴を全部削除", "再生リストに追加")) { _, which ->
+                    .setItems(
+                        arrayOf(
+                            "履歴から削除", "履歴を全部削除", "再生リストに追加",
+                            subscribeLabel(entry.item),
+                        )
+                    ) { _, which ->
                         when (which) {
                             0 -> { Store.removeHistory(this, entry.item.url); showHistory() }
                             1 -> { Store.clearHistory(this); showHistory() }
                             2 -> showAddToPlaylistDialog(entry.item)
+                            3 -> toggleSubscribe(entry.item)
                         }
                     }
                     .show()
@@ -787,15 +1033,72 @@ class MainActivity : Activity() {
                 val list = playlists.getOrNull(position) ?: return
                 AlertDialog.Builder(this)
                     .setTitle(list.name)
-                    .setMessage("この再生リストを削除しますか？")
-                    .setPositiveButton("削除") { _, _ ->
-                        Store.deletePlaylist(this, list.id)
-                        showPlaylists()
+                    .setItems(arrayOf("名前を変更", "削除")) { _, which ->
+                        if (which == 0) showRenamePlaylistDialog(list)
+                        else {
+                            AlertDialog.Builder(this)
+                                .setTitle(list.name)
+                                .setMessage("この再生リストを削除しますか？")
+                                .setPositiveButton("削除") { _, _ ->
+                                    Store.deletePlaylist(this, list.id)
+                                    showPlaylists()
+                                }
+                                .setNegativeButton("キャンセル", null)
+                                .show()
+                        }
                     }
-                    .setNegativeButton("キャンセル", null)
+                    .show()
+            }
+            Mode.CHANNELS -> {
+                val channel = channelSubs.getOrNull(position) ?: return
+                AlertDialog.Builder(this)
+                    .setTitle(channel.name)
+                    .setItems(arrayOf("動画一覧", "登録を解除")) { _, which ->
+                        if (which == 0) showChannelVideos(channel)
+                        else {
+                            Store.unsubscribe(this, channel.url)
+                            showChannels()
+                        }
+                    }
+                    .show()
+            }
+            Mode.SEARCH_HISTORY -> {
+                val entry = searchHistoryEntries.getOrNull(position) ?: return
+                AlertDialog.Builder(this)
+                    .setTitle(entry.query)
+                    .setItems(arrayOf("履歴から削除", "検索履歴を全部削除")) { _, which ->
+                        if (which == 0) {
+                            Store.removeSearchHistory(this, entry.query, entry.musicOnly)
+                        } else {
+                            Store.clearSearchHistory(this)
+                        }
+                        showSearchHistory()
+                    }
                     .show()
             }
         }
+    }
+
+    /** 再生リスト名の変更 (0.7)。 */
+    private fun showRenamePlaylistDialog(list: Playlist) {
+        val input = EditText(this).apply {
+            setText(list.name)
+            setSelection(text.length)
+            hint = "新しい名前"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("リスト名を変更")
+            .setView(input)
+            .setPositiveButton("変更") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    Store.renamePlaylist(this, list.id, name)
+                    showPlaylists()
+                    setStatus("リスト名を「$name」に変更しました")
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun showAddToPlaylistDialog(item: VideoItem) {

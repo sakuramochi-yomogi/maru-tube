@@ -2,7 +2,7 @@ package jp.maruclaude.marutube
 
 /** バージョンはここ1か所で管理する。Extractorを上げる時は deps の jar と合わせてここも更新。 */
 object Versions {
-    const val APP = "0.6.3"
+    const val APP = "0.7"
     const val EXTRACTOR = "v0.27.2"
 }
 
@@ -18,6 +18,10 @@ data class VideoItem(
     val thumbnailUrl: String?,
     val isLive: Boolean = false,
     val isShort: Boolean = false,
+    /** 投稿チャンネルのURL (0.7 チャンネル登録用)。分からなければnull。 */
+    val uploaderUrl: String? = null,
+    /** 投稿日時 (epoch ms)。新着まとめの並べ替え用。不明なら0。 */
+    val uploadedAtMs: Long = 0L,
 )
 
 /** 選択された再生方式。プレイヤーはこれでMediaSourceの組み立て方を決める。 */
@@ -60,6 +64,10 @@ data class VideoDetail(
     val audioItag: Int? = null,
     /** 関連動画 (上下フリックで移動)。取得できない場合は空。 */
     val related: List<VideoItem> = emptyList(),
+    /** 投稿チャンネルのURL (0.7 チャンネル登録用)。 */
+    val uploaderUrl: String? = null,
+    /** 投稿チャンネルのアイコンURL (登録時の表示用)。 */
+    val uploaderAvatarUrl: String? = null,
 )
 
 fun formatDuration(sec: Long): String {

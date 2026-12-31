@@ -175,6 +175,24 @@ class RoundActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         column.addView(homeButtons)
+        // 登録チャンネル / 新着まとめ (0.7)
+        val channelButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+        }
+        channelButtons.addView(Ui.button(this, "🔔 登録").apply {
+            setOnClickListener { showChannelPicker() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        })
+        channelButtons.addView(Ui.button(this, "🆕 新着").apply {
+            setOnClickListener { showLatestCarousel() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        column.addView(channelButtons)
         // 音楽のみ検索の切替 (0.5.2)。音声検索にも効く。設定はメイン画面と共通。
         column.addView(Ui.button(this, "").apply {
             fun refresh() {
@@ -260,6 +278,7 @@ class RoundActivity : Activity() {
             if (error != null) {
                 showError(error.summary, "音声/丸画面検索: $query", error.detail) { doSearch(query) }
             } else {
+                Store.addSearchHistory(this, query, musicOnly)
                 showCarousel(items)
             }
         }
@@ -353,9 +372,14 @@ class RoundActivity : Activity() {
         items: List<VideoItem>,
         queueName: String = "検索結果",
         resumeFor: (VideoItem) -> Long = { 0L },
+        onSelect: ((VideoItem) -> Unit)? = null,
     ) {
         container.removeAllViews()
         val carouselView = CarouselView(this, items) { item ->
+            if (onSelect != null) {
+                onSelect(item)
+                return@CarouselView
+            }
             PlayQueue.set(queueName, items, items.indexOf(item).coerceAtLeast(0))
             val tapMs = android.os.SystemClock.elapsedRealtime()
             val intent = Intent(this, PlayerActivity::class.java).apply {
@@ -423,6 +447,62 @@ class RoundActivity : Activity() {
             gravity = Gravity.BOTTOM or Gravity.END
             setMargins(0, 0, margin, margin)
         })
+    }
+
+    /** 登録チャンネル選択 (0.7)。カルーセルで選び、タップで動画一覧へ。 */
+    private fun showChannelPicker() {
+        val channels = Store.channels(this)
+        DiagLog.log("round", "登録チャンネル選択 ${channels.size}件")
+        if (channels.isEmpty()) {
+            showHome("登録チャンネルはまだありません")
+            return
+        }
+        val items = channels.map {
+            VideoItem(it.url, it.name, "登録チャンネル", -1, it.avatarUrl)
+        }
+        showCarousel(items, queueName = "登録チャンネル") { item ->
+            val channel = channels.firstOrNull { it.url == item.url } ?: return@showCarousel
+            showChannelVideosCarousel(channel)
+        }
+    }
+
+    private fun showChannelVideosCarousel(channel: ChannelSub) {
+        showLoading("${channel.name}\nの動画を読み込み中…")
+        YouTubeRepository.channelVideos(channel.url) { name, avatar, videos, error, _ ->
+            if (isFinishing || isDestroyed) return@channelVideos
+            if (error != null) {
+                showError(error.summary, "チャンネル動画: ${channel.name}", error.detail) {
+                    showChannelVideosCarousel(channel)
+                }
+            } else {
+                if (!name.isNullOrBlank()) {
+                    Store.refreshChannelInfo(this, channel.url, name, avatar)
+                }
+                if (videos.isEmpty()) showHome("動画がありませんでした")
+                else showCarousel(videos, queueName = name ?: channel.name)
+            }
+        }
+    }
+
+    /** 登録チャンネルの新着まとめ (0.7)。 */
+    private fun showLatestCarousel() {
+        val channels = Store.channels(this)
+        DiagLog.log("round", "新着まとめ ${channels.size}チャンネル")
+        if (channels.isEmpty()) {
+            showHome("登録チャンネルはまだありません")
+            return
+        }
+        showLoading("新着を集めています…")
+        YouTubeRepository.latestFromChannels(channels) { items, error, _ ->
+            if (isFinishing || isDestroyed) return@latestFromChannels
+            if (error != null) {
+                showError(error.summary, "新着まとめ", error.detail) { showLatestCarousel() }
+            } else if (items.isEmpty()) {
+                showHome("新着がありませんでした")
+            } else {
+                showCarousel(items, queueName = "新着まとめ")
+            }
+        }
     }
 
     private fun startVoiceSearch() {

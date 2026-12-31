@@ -228,6 +228,8 @@ class PlayerActivity : Activity() {
     private var repeatButton: android.widget.Button? = null
     private var backButton: android.widget.Button? = null
     private var addListButton: android.widget.Button? = null
+    /** チャンネル登録/解除 (0.7)。 */
+    private var subscribeButton: android.widget.Button? = null
     private var diagLineView: TextView? = null
     /** 下部コントロールバー (0.6.2): 時間/シークバー/ボタンを1か所にまとめる。 */
     private lateinit var bottomControls: LinearLayout
@@ -484,6 +486,12 @@ class PlayerActivity : Activity() {
         }
 
         addListButton?.contentDescription = "リストに追加"
+        // チャンネル登録/解除 (0.7)。ログインなし・端末内保存。
+        subscribeButton = Ui.button(this, "🔔 登録").apply {
+            setOnClickListener { toggleSubscribe() }
+        }
+        subscribeButton?.contentDescription = "チャンネル登録"
+        refreshSubscribeButton()
         // 音声のみ⇔動画の一発切替 (0.5.2)。画質ボタンの循環連打は不要。
         audioToggleButton = Ui.button(this, "").apply {
             setOnClickListener { toggleAudioOnly() }
@@ -871,6 +879,7 @@ class PlayerActivity : Activity() {
             titleLabel.text = result.title
             metaLabel.text = "${result.uploader} / ${result.streamLabel}" +
                 if (result.isLive) " / LIVE" else ""
+            refreshSubscribeButton()
             ThumbLoader.load(result.thumbnailUrl) { bitmap: Bitmap? ->
                 if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
             }
@@ -1608,13 +1617,15 @@ class PlayerActivity : Activity() {
                 listOf(
                     buttonRowA to listOf(
                         backButton, audioToggleButton, shuffleButton,
-                        repeatButton, qualityButton, addListButton,
+                        repeatButton, qualityButton, addListButton, subscribeButton,
                     ),
                     buttonRowB to emptyList(),
                 )
             } else {
                 listOf(
-                    buttonRowA to listOf(audioToggleButton, shuffleButton, repeatButton),
+                    buttonRowA to listOf(
+                        audioToggleButton, shuffleButton, repeatButton, subscribeButton,
+                    ),
                     buttonRowB to listOf(qualityButton, backButton, addListButton),
                 )
             }
@@ -1640,7 +1651,7 @@ class PlayerActivity : Activity() {
         val alpha = if (round) 0.92f else 1f
         listOf(
             qualityButton, backButton, addListButton,
-            audioToggleButton, shuffleButton, repeatButton,
+            audioToggleButton, shuffleButton, repeatButton, subscribeButton,
         ).forEach { button ->
             button ?: return@forEach
             button.alpha = alpha
@@ -1660,6 +1671,7 @@ class PlayerActivity : Activity() {
         refreshQualityButton()
         refreshAudioToggleButton()
         refreshShuffleRepeatButtons()
+        refreshSubscribeButton()
 
         // シークバーはメイン画面 (縦・全画面とも) で下部バー内、
         // アークは丸画面だけ。
@@ -1942,6 +1954,8 @@ class PlayerActivity : Activity() {
             durationSec = d?.durationSec ?: -1,
             thumbnailUrl = d?.thumbnailUrl,
             isLive = d?.isLive ?: false,
+            uploaderUrl = d?.uploaderUrl ?: PlayQueue.current()
+                ?.takeIf { it.url == videoUrl }?.uploaderUrl,
         )
     }
 
@@ -2059,6 +2073,7 @@ class PlayerActivity : Activity() {
         videoUrl = item.url
         titleLabel.text = item.title
         metaLabel.text = item.uploader
+        refreshSubscribeButton()
         ThumbLoader.load(item.thumbnailUrl) { bitmap ->
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
@@ -2068,6 +2083,49 @@ class PlayerActivity : Activity() {
         showOverlayTemporarily()
         DiagLog.log("player", "動画切替 ($reason) host=${DiagLog.hostOf(item.url)}")
         loadDetail(resumeMs = 0L)
+    }
+
+    /** 現在の動画のチャンネル情報。詳細未取得時はキュー側の情報で代用。 */
+    private fun currentChannel(): ChannelSub? {
+        val d = detail
+        val url = d?.uploaderUrl ?: PlayQueue.current()
+            ?.takeIf { it.url == videoUrl }?.uploaderUrl
+        if (url.isNullOrBlank()) return null
+        val name = d?.uploader?.takeIf { it.isNotBlank() }
+            ?: PlayQueue.current()?.takeIf { it.url == videoUrl }?.uploader
+            ?: ""
+        return ChannelSub(url, name, d?.uploaderAvatarUrl, System.currentTimeMillis())
+    }
+
+    private fun refreshSubscribeButton() {
+        val button = subscribeButton ?: return
+        val channel = currentChannel()
+        val subscribed = Store.isSubscribed(this, channel?.url)
+        button.text = when {
+            isRoundDisplay() && subscribed -> "🔕 解除"
+            isRoundDisplay() -> "🔔 登録"
+            subscribed -> "🔕 登録解除"
+            else -> "🔔 チャンネル登録"
+        }
+        button.alpha = if (channel == null) 0.5f else 1f
+    }
+
+    /** チャンネル登録/解除 (0.7)。 */
+    private fun toggleSubscribe() {
+        val channel = currentChannel()
+        if (channel == null) {
+            Toast.makeText(this, "チャンネル情報を取得中です", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Store.isSubscribed(this, channel.url)) {
+            Store.unsubscribe(this, channel.url)
+            Toast.makeText(this, "「${channel.name}」の登録を解除しました", Toast.LENGTH_SHORT).show()
+        } else {
+            Store.subscribe(this, channel)
+            Toast.makeText(this, "「${channel.name}」を登録しました", Toast.LENGTH_SHORT).show()
+        }
+        refreshSubscribeButton()
+        showOverlayTemporarily()
     }
 
     private fun showAddToPlaylistDialog() {
