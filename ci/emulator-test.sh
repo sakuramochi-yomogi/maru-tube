@@ -55,6 +55,22 @@ if [ -f "$ROUND_KT" ]; then
     echo "::error::restore no-autoplay wiring check failed"
     exit 1
   fi
+  # 0.9.4: 動画タブが無いチャンネル (アーティスト/トピック系) の代替取得と、
+  # チャンネル単位の連続再生入口の再発防止をソースで確認する
+  # (エミュレータではYouTube側判定で実チャンネル取得が不安定なため)。
+  REPO_KT="app/src/main/java/jp/maruclaude/marutube/YouTubeRepository.kt"
+  MAIN_KT="app/src/main/java/jp/maruclaude/marutube/MainActivity.kt"
+  if grep -q "アップロード再生リスト" "$REPO_KT" && \
+     grep -q "タブ一覧=\[" "$REPO_KT" && \
+     grep -q "allChannelVideos" "$REPO_KT" && \
+     grep -q "このチャンネルを再生" "$MAIN_KT" && \
+     grep -q "このチャンネルを再生" "$ROUND_KT" && \
+     grep -q "showChannelActions" "$ROUND_KT"; then
+    echo "channel fallback and per-channel play wiring OK (static check)"
+  else
+    echo "::error::channel fallback and per-channel play wiring check failed"
+    exit 1
+  fi
 fi
 
 dump_ui() {

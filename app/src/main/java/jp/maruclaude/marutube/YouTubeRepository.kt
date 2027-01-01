@@ -32,6 +32,7 @@ import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.linkhandler.ListLinkHandler
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.search.SearchExtractor
 import org.schabi.newpipe.extractor.search.SearchInfo
@@ -61,6 +62,9 @@ object YouTubeRepository {
      */
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+
+    /** チャンネルID抽出用 (アップロード再生リスト生成、0.9.4)。 */
+    private val CHANNEL_ID_REGEX = Regex("UC[0-9A-Za-z_-]{22}")
 
     /**
      * ストリームURLの発行クライアント (クエリの c=) に合わせたUser-Agent。
@@ -418,7 +422,9 @@ object YouTubeRepository {
     /** チャンネル動画一覧セッション (追加読み込み用)。 */
     private class ChannelSession(
         val channelUrl: String,
-        val tabHandler: ListLinkHandler,
+        val tabHandler: ListLinkHandler?,
+        val playlistUrl: String?,
+        val route: String,
         var nextPage: Page?,
         var pageCount: Int = 1,
     )
@@ -427,7 +433,7 @@ object YouTubeRepository {
     private var channelSession: ChannelSession? = null
 
     /**
-     * チャンネルの動画一覧を取得する (0.7)。動画タブ (無ければ曲タブ) を使う。
+     * チャンネルの動画一覧を取得する (0.7、代替経路は0.9.4)。
      * name/avatarは登録情報の更新用。hasNext=trueなら channelVideosMore で続きが取れる。
      */
     fun channelVideos(
@@ -444,7 +450,8 @@ object YouTubeRepository {
                 onSuccess = {
                     DiagLog.log(
                         "channel",
-                        "動画一覧取得成功 ${it.third.size}件 次ページ=${if (it.fifth) "有" else "無"}"
+                        "動画一覧取得成功 ${it.third.size}件 経路=${it.route} " +
+                            "次ページ=${if (it.fifth) "有" else "無"}"
                     )
                 },
                 onFailure = {
@@ -460,7 +467,7 @@ object YouTubeRepository {
         }
     }
 
-    /** チャンネル動画一覧の続きを取得する (0.7)。 */
+    /** チャンネル動画一覧の続きを取得する (0.7、代替経路の続きは0.9.4)。 */
     fun channelVideosMore(
         channelUrl: String,
         callback: (items: List<VideoItem>, error: AppError?, hasNext: Boolean) -> Unit,
@@ -471,13 +478,22 @@ object YouTubeRepository {
             mainHandler.post { callback(emptyList(), null, false) }
             return
         }
-        DiagLog.log("channel", "追加読み込み開始 (${session.pageCount + 1}ページ目)")
+        DiagLog.log(
+            "channel",
+            "追加読み込み開始 (${session.pageCount + 1}ページ目 経路=${session.route})"
+        )
         executor.execute {
             val result = runCatching {
                 val page = session.nextPage ?: return@runCatching emptyList<VideoItem>() to false
-                val resultPage = ChannelTabInfo.getMoreItems(
-                    ServiceList.YouTube, session.tabHandler, page,
-                )
+                val resultPage = when {
+                    session.playlistUrl != null -> PlaylistInfo.getMoreItems(
+                        ServiceList.YouTube, session.playlistUrl, page,
+                    )
+                    session.tabHandler != null -> ChannelTabInfo.getMoreItems(
+                        ServiceList.YouTube, session.tabHandler, page,
+                    )
+                    else -> return@runCatching emptyList<VideoItem>() to false
+                }
                 val items = resultPage.items.filterIsInstance<StreamInfoItem>()
                     .map { toVideoItem(it) }
                 if (items.isEmpty()) {
@@ -491,8 +507,8 @@ object YouTubeRepository {
                 onSuccess = {
                     DiagLog.log(
                         "channel",
-                        "追加読み込み成功 +${it.first.size}件 (${session.pageCount}ページ目)" +
-                            " 次ページ=${if (it.second) "有" else "無"}"
+                        "追加読み込み成功 +${it.first.size}件 (${session.pageCount}ページ目) " +
+                            "次ページ=${if (it.second) "有" else "無"}"
                     )
                 },
                 onFailure = {
@@ -517,38 +533,283 @@ object YouTubeRepository {
         val third: List<VideoItem>,
         val fourth: Unit = Unit,
         val fifth: Boolean,
+        val route: String,
+    )
+
+    /** チャンネル動画の1ページ分と、続き取得に必要な経路情報。 */
+    private data class ChannelPage(
+        val items: List<VideoItem>,
+        val nextPage: Page?,
+        val tabHandler: ListLinkHandler? = null,
+        val playlistUrl: String? = null,
+        val route: String,
     )
 
     private fun channelVideosBlocking(channelUrl: String): ChannelResult {
         init()
         val info = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
-        val handler = pickChannelTab(info)
-            ?: throw ExtractionException("チャンネルの動画タブが見つかりませんでした")
-        val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, handler)
-        val items = tabInfo.relatedItems.filterIsInstance<StreamInfoItem>()
-            .map { toVideoItem(it) }
-        if (items.isEmpty()) {
-            tabInfo.errors.firstOrNull()?.let { throw it }
-        }
-        val nextPage = if (tabInfo.hasNextPage()) tabInfo.nextPage else null
-        channelSession = ChannelSession(channelUrl, handler, nextPage)
+        val page = fetchChannelPage(info, channelUrl)
+        channelSession = ChannelSession(
+            channelUrl = channelUrl,
+            tabHandler = page.tabHandler,
+            playlistUrl = page.playlistUrl,
+            route = page.route,
+            nextPage = page.nextPage,
+        )
         return ChannelResult(
             info.name,
             pickThumbnail(info.avatars.map { it.url to it.width }),
-            items,
+            page.items,
             Unit,
-            nextPage != null,
+            page.nextPage != null,
+            page.route,
         )
     }
 
-    /** 動画タブ優先、無ければ曲タブ、それも無ければ先頭タブ。 */
-    private fun pickChannelTab(info: ChannelInfo): ListLinkHandler? {
-        val tabs = runCatching { info.tabs }.getOrDefault(emptyList())
-        fun hasFilter(tab: ListLinkHandler, filter: String) =
-            runCatching { tab.contentFilters?.contains(filter) == true }.getOrDefault(false)
-        return tabs.firstOrNull { hasFilter(it, ChannelTabs.VIDEOS) }
-            ?: tabs.firstOrNull { hasFilter(it, ChannelTabs.TRACKS) }
-            ?: tabs.firstOrNull()
+    /**
+     * チャンネル動画の取得経路 (0.9.4)。
+     *
+     * 通常チャンネルは従来通り動画タブ (無ければ曲タブ) を最優先する。
+     * アーティスト/トピック系など、Extractorがタブ一覧を返さない・動画タブが
+     * 無いチャンネルでは、他の動画系タブ、アップロード再生リスト
+     * (UU…)、タブURLを直接組み立てた取得、リリース/再生リストタブ内の
+     * 再生リスト展開、チャンネル名検索の順に代替経路を試す。
+     * どの経路も動画が0件なら失敗として次へ進む。
+     */
+    private fun fetchChannelPage(info: ChannelInfo, channelUrl: String): ChannelPage {
+        val tabs = runCatching { info.tabs }.getOrDefault(emptyList()).orEmpty()
+        val tabKinds = tabs.map { tab ->
+            runCatching { tab.contentFilters }.getOrNull()
+                ?.filter { it.isNotBlank() }
+                ?.joinToString("+")
+                ?.takeIf { it.isNotBlank() }
+                ?: "不明"
+        }
+        DiagLog.log(
+            "channel",
+            "タブ一覧=[${if (tabKinds.isEmpty()) "なし" else tabKinds.joinToString(",")}]"
+        )
+
+        fun filtersOf(tab: ListLinkHandler): List<String> =
+            runCatching { tab.contentFilters }.getOrNull().orEmpty()
+
+        fun tabPage(tab: ListLinkHandler, route: String): ChannelPage {
+            val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
+            val items = tabInfo.relatedItems.filterIsInstance<StreamInfoItem>()
+                .map { toVideoItem(it) }
+            if (items.isEmpty()) {
+                tabInfo.errors.firstOrNull()?.let { throw it }
+                throw ExtractionException("この経路では動画が見つかりませんでした")
+            }
+            return ChannelPage(
+                items = items,
+                nextPage = if (tabInfo.hasNextPage()) tabInfo.nextPage else null,
+                tabHandler = tab,
+                route = route,
+            )
+        }
+
+        val attempts = mutableListOf<Pair<String, () -> ChannelPage>>()
+        val attemptedFilters = mutableSetOf<String>()
+
+        // 従来経路を最優先し、通常チャンネルの並び・続き取得を変えない。
+        for (filter in listOf(ChannelTabs.VIDEOS, ChannelTabs.TRACKS)) {
+            tabs.firstOrNull { filter in filtersOf(it) }?.let { tab ->
+                attemptedFilters += filter
+                attempts += "タブ:$filter" to { tabPage(tab, "タブ:$filter") }
+            }
+        }
+        // 動画系の他タブ。channels/playlists/albumsは動画そのものではないため後段。
+        for (filter in listOf(
+            ChannelTabs.SHORTS,
+            ChannelTabs.LIVESTREAMS,
+            ChannelTabs.PODCASTS,
+            ChannelTabs.COURSES,
+            ChannelTabs.LIKES,
+        )) {
+            tabs.firstOrNull { filter in filtersOf(it) }?.let { tab ->
+                attemptedFilters += filter
+                attempts += "タブ:$filter" to { tabPage(tab, "タブ:$filter") }
+            }
+        }
+
+        // アップロード再生リスト (UC… -> UU…)。タブ一覧が空でも使える。
+        uploadsPlaylistUrl(info, channelUrl)?.let { playlistUrl ->
+            attempts += "アップロード再生リスト" to {
+                val playlist = PlaylistInfo.getInfo(ServiceList.YouTube, playlistUrl)
+                val items = playlist.relatedItems.map { toVideoItem(it) }
+                if (items.isEmpty()) {
+                    playlist.errors.firstOrNull()?.let { throw it }
+                    throw ExtractionException("アップロード再生リストが空でした")
+                }
+                ChannelPage(
+                    items = items,
+                    nextPage = if (playlist.hasNextPage()) playlist.nextPage else null,
+                    playlistUrl = playlistUrl,
+                    route = "アップロード再生リスト",
+                )
+            }
+        }
+
+        // タブ一覧に無くても、既知のタブURLを直接組み立てて試す。
+        for (filter in listOf(
+            ChannelTabs.VIDEOS,
+            ChannelTabs.SHORTS,
+            ChannelTabs.LIVESTREAMS,
+            ChannelTabs.PODCASTS,
+            ChannelTabs.COURSES,
+        )) {
+            if (filter in attemptedFilters) continue
+            manualChannelTab(info, channelUrl, filter)?.let { tab ->
+                attempts += "直接タブ:$filter" to { tabPage(tab, "直接タブ:$filter") }
+            }
+        }
+
+        // リリース/再生リストタブは再生リスト一覧なので、先頭数件を展開する。
+        for (filter in listOf(ChannelTabs.ALBUMS, ChannelTabs.PLAYLISTS)) {
+            val tab = tabs.firstOrNull { filter in filtersOf(it) }
+                ?: manualChannelTab(info, channelUrl, filter)
+            if (tab != null) {
+                val route = "タブ内再生リスト:$filter"
+                attempts += route to {
+                    val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
+                    val playlists = tabInfo.relatedItems
+                        .filterIsInstance<PlaylistInfoItem>()
+                        .take(3)
+                    if (playlists.isEmpty()) {
+                        tabInfo.errors.firstOrNull()?.let { throw it }
+                        throw ExtractionException("再生リストが見つかりませんでした")
+                    }
+                    val items = mutableListOf<VideoItem>()
+                    var lastError: Throwable? = null
+                    for (playlistItem in playlists) {
+                        runCatching {
+                            PlaylistInfo.getInfo(ServiceList.YouTube, playlistItem.url)
+                                .relatedItems.map { toVideoItem(it) }
+                        }.onSuccess { items += it }
+                            .onFailure { lastError = it }
+                    }
+                    val distinct = items.distinctBy { it.url }
+                    if (distinct.isEmpty()) {
+                        lastError?.let { throw it }
+                        throw ExtractionException("再生リスト内の動画が見つかりませんでした")
+                    }
+                    ChannelPage(items = distinct, nextPage = null, route = route)
+                }
+            }
+        }
+
+        // 最後の代替: チャンネル名で動画検索し、投稿元が一致するものだけ使う。
+        attempts += "チャンネル名検索" to {
+            channelSearchPage(info, channelUrl)
+        }
+
+        var lastError: Throwable? = null
+        for ((route, attempt) in attempts) {
+            val result = runCatching { attempt() }
+            result.onSuccess { page ->
+                if (route != "タブ:${ChannelTabs.VIDEOS}" &&
+                    route != "タブ:${ChannelTabs.TRACKS}"
+                ) {
+                    DiagLog.log("channel", "代替経路で取得 経路=$route ${page.items.size}件")
+                }
+                return page
+            }.onFailure { error ->
+                lastError = error
+                DiagLog.log(
+                    "channel",
+                    "経路失敗 経路=$route ${error.javaClass.simpleName}: " +
+                        (error.message ?: "").take(120)
+                )
+            }
+        }
+        throw ExtractionException(
+            "このチャンネルの動画一覧を取得できませんでした。時間を置いて再試行してください",
+            lastError,
+        )
+    }
+
+    /** チャンネルID (UC…) からアップロード再生リスト (UU…) のURLを作る。 */
+    private fun uploadsPlaylistUrl(info: ChannelInfo, channelUrl: String): String? {
+        val channelId = listOf(info.id, info.url, info.originalUrl, channelUrl)
+            .firstNotNullOfOrNull { value ->
+                value?.let { CHANNEL_ID_REGEX.find(it)?.value }
+            }
+            ?: return null
+        return "https://www.youtube.com/playlist?list=UU${channelId.drop(2)}"
+    }
+
+    /** タブ一覧に無い場合に、既知のタブURLからハンドラを組み立てる。 */
+    private fun manualChannelTab(
+        info: ChannelInfo,
+        channelUrl: String,
+        filter: String,
+    ): ListLinkHandler? {
+        val suffix = when (filter) {
+            ChannelTabs.VIDEOS -> "/videos"
+            ChannelTabs.SHORTS -> "/shorts"
+            ChannelTabs.LIVESTREAMS -> "/streams"
+            ChannelTabs.ALBUMS -> "/releases"
+            ChannelTabs.PLAYLISTS -> "/playlists"
+            ChannelTabs.PODCASTS -> "/podcasts"
+            ChannelTabs.COURSES -> "/courses"
+            else -> return null
+        }
+        val base = channelBaseUrl(info, channelUrl) ?: return null
+        val url = base + suffix
+        return ListLinkHandler(url, url, info.id ?: channelUrl, listOf(filter), "")
+    }
+
+    private fun channelBaseUrl(info: ChannelInfo, channelUrl: String): String? {
+        val raw = listOf(info.url, info.originalUrl, channelUrl)
+            .firstOrNull { !it.isNullOrBlank() }
+            ?: return null
+        var base = raw.substringBefore('?').substringBefore('#').trimEnd('/')
+        for (suffix in listOf(
+            "/videos", "/shorts", "/streams", "/releases", "/playlists",
+            "/podcasts", "/courses", "/featured", "/about",
+        )) {
+            if (base.endsWith(suffix)) {
+                base = base.dropLast(suffix.length)
+                break
+            }
+        }
+        // YouTube Music側のURLで登録されていても、通常側のタブURLで試す。
+        base = base.replace("://music.youtube.com/", "://www.youtube.com/")
+        return base.takeIf { it.contains("youtube.com/") }
+    }
+
+    /** チャンネル名検索から、投稿元がこのチャンネルの動画だけを集める。 */
+    private fun channelSearchPage(info: ChannelInfo, channelUrl: String): ChannelPage {
+        val name = info.name?.takeIf { it.isNotBlank() }
+            ?: throw ExtractionException("チャンネル名が分かりませんでした")
+        val channelId = listOf(info.id, info.url, info.originalUrl, channelUrl)
+            .firstNotNullOfOrNull { value ->
+                value?.let { CHANNEL_ID_REGEX.find(it)?.value }
+            }
+        val extractor = ServiceList.YouTube.getSearchExtractor(
+            name,
+            listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+            "",
+        )
+        extractor.fetchPage()
+        val searchInfo = SearchInfo.getInfo(extractor)
+        val items = searchInfo.relatedItems.filterIsInstance<StreamInfoItem>()
+            .filter { item ->
+                val uploaderUrl = item.uploaderUrl.orEmpty()
+                if (channelId != null) {
+                    uploaderUrl.contains(channelId)
+                } else {
+                    item.uploaderName == name
+                }
+            }
+            .map { toVideoItem(it) }
+            .distinctBy { it.url }
+        if (items.isEmpty()) {
+            searchInfo.errors.firstOrNull()?.let { throw it }
+            throw ExtractionException("検索でもこのチャンネルの動画が見つかりませんでした")
+        }
+        return ChannelPage(items = items, nextPage = null, route = "チャンネル名検索")
     }
 
     /**
@@ -559,53 +820,86 @@ object YouTubeRepository {
     fun latestFromChannels(
         channels: List<ChannelSub>,
         callback: (items: List<VideoItem>, error: AppError?, okChannels: Int) -> Unit,
+    ) = channelCollection(channels, perChannel = 5, purpose = "新着まとめ", callback = callback)
+
+    /**
+     * 登録チャンネル全般の再生用まとめ (0.9.4)。各チャンネル直近20件を
+     * 集めて新着順の1キューにする。一部失敗しても取れた分で再生できる。
+     */
+    fun allChannelVideos(
+        channels: List<ChannelSub>,
+        callback: (items: List<VideoItem>, error: AppError?, okChannels: Int) -> Unit,
+    ) = channelCollection(
+        channels,
+        perChannel = 20,
+        purpose = "登録チャンネル全般",
+        callback = callback,
+    )
+
+    private fun channelCollection(
+        channels: List<ChannelSub>,
+        perChannel: Int,
+        purpose: String,
+        callback: (items: List<VideoItem>, error: AppError?, okChannels: Int) -> Unit,
     ) {
         val targets = channels.take(30)
-        DiagLog.log("channel", "新着まとめ取得開始 登録=${channels.size}件 対象=${targets.size}件")
+        DiagLog.log(
+            "channel",
+            "$purpose 取得開始 登録=${channels.size}件 対象=${targets.size}件 " +
+                "各チャンネル最大${perChannel}件"
+        )
         executor.execute {
-            val futures = targets.map { channel ->
-                executor.submit<List<VideoItem>> {
-                    runCatching {
-                        init()
-                        val info = ChannelInfo.getInfo(ServiceList.YouTube, channel.url)
-                        val handler = pickChannelTab(info) ?: return@runCatching emptyList()
-                        val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, handler)
-                        tabInfo.relatedItems.filterIsInstance<StreamInfoItem>()
-                            .take(5).map { toVideoItem(it) }
-                    }.getOrElse {
-                        DiagLog.log(
-                            "channel",
-                            "新着取得失敗 ${channel.name} ${it.javaClass.simpleName}"
-                        )
-                        emptyList()
+            // 全チャンネル同時取得で通信を詰まらせないよう、集約取得は4並列まで。
+            val pool = Executors.newFixedThreadPool(4)
+            try {
+                val futures = targets.map { channel ->
+                    pool.submit<List<VideoItem>> {
+                        runCatching {
+                            init()
+                            val info = ChannelInfo.getInfo(ServiceList.YouTube, channel.url)
+                            fetchChannelPage(info, channel.url).items.take(perChannel)
+                        }.getOrElse {
+                            DiagLog.log(
+                                "channel",
+                                "$purpose 取得失敗 ${channel.name} ${it.javaClass.simpleName}"
+                            )
+                            emptyList()
+                        }
                     }
                 }
-            }
-            var okChannels = 0
-            val merged = mutableListOf<VideoItem>()
-            for (future in futures) {
-                val items = runCatching {
-                    future.get(60, TimeUnit.SECONDS)
-                }.getOrDefault(emptyList())
-                if (items.isNotEmpty()) okChannels++
-                merged.addAll(items)
-            }
-            val sorted = merged.distinctBy { it.url }
-                .sortedByDescending { it.uploadedAtMs }
-            DiagLog.log(
-                "channel",
-                "新着まとめ取得完了 ${sorted.size}件 (成功${okChannels}/${targets.size}チャンネル)"
-            )
-            mainHandler.post {
-                if (sorted.isEmpty() && targets.isNotEmpty()) {
-                    callback(
-                        emptyList(),
-                        AppError("新着を取得できませんでした。時間を置いて再試行してください", ""),
-                        okChannels,
-                    )
-                } else {
-                    callback(sorted, null, okChannels)
+                var okChannels = 0
+                val merged = mutableListOf<VideoItem>()
+                for (future in futures) {
+                    val items = runCatching {
+                        future.get(90, TimeUnit.SECONDS)
+                    }.getOrDefault(emptyList())
+                    if (items.isNotEmpty()) okChannels++
+                    merged.addAll(items)
                 }
+                val sorted = merged.distinctBy { it.url }
+                    .sortedByDescending { it.uploadedAtMs }
+                DiagLog.log(
+                    "channel",
+                    "$purpose 取得完了 合計${sorted.size}件 " +
+                        "(成功${okChannels}/${targets.size}チャンネル)"
+                )
+                mainHandler.post {
+                    if (sorted.isEmpty() && targets.isNotEmpty()) {
+                        callback(
+                            emptyList(),
+                            AppError(
+                                "登録チャンネルの動画を取得できませんでした。" +
+                                    "時間を置いて再試行してください",
+                                "",
+                            ),
+                            okChannels,
+                        )
+                    } else {
+                        callback(sorted, null, okChannels)
+                    }
+                }
+            } finally {
+                pool.shutdown()
             }
         }
     }

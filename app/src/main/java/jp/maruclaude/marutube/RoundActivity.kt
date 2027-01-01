@@ -217,6 +217,12 @@ class RoundActivity : Activity() {
         channelButtons.addView(Ui.button(this, "🆕 新着").apply {
             setOnClickListener { showLatestCarousel() }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        })
+        // 全登録ミックス再生は補助入口 (0.9.4)。主役はチャンネル単位の再生。
+        channelButtons.addView(Ui.button(this, "▶ 全部").apply {
+            setOnClickListener { playAllChannelsCarousel() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         column.addView(channelButtons)
         // 音楽のみ検索の切替 (0.5.2)。音声検索にも効く。設定はメイン画面と共通。
@@ -582,7 +588,7 @@ class RoundActivity : Activity() {
         }
         showCarouselSelect(items, queueName = "登録チャンネル") { item ->
             val channel = channels.firstOrNull { it.url == item.url } ?: return@showCarouselSelect
-            showChannelVideosCarousel(channel)
+            showChannelActions(channel)
         }
     }
 
@@ -623,6 +629,105 @@ class RoundActivity : Activity() {
                 showCarousel(items, queueName = "新着まとめ")
             }
         }
+    }
+
+    /**
+     * 登録チャンネルの操作選択 (0.9.4)。主役は「このチャンネルを再生」で、
+     * 選んだチャンネルの動画/曲をそのまま続けて流す。
+     */
+    private fun showChannelActions(channel: ChannelSub) {
+        carousel = null
+        container.removeAllViews()
+        val column = safeColumn()
+        column.addView(Ui.label(this, channel.name, 18f, bold = true).apply {
+            gravity = Gravity.CENTER
+        })
+        column.addView(Ui.button(this, "▶ このチャンネルを再生", accent = true).apply {
+            setOnClickListener { playChannelCarousel(channel) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 16f) }
+        })
+        column.addView(Ui.button(this, "動画一覧").apply {
+            setOnClickListener { showChannelVideosCarousel(channel) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+        })
+        column.addView(Ui.button(this, "⌂ ホーム").apply {
+            setOnClickListener { showHome() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
+        })
+        container.addView(column)
+    }
+
+    /** 選んだチャンネルを取得してすぐ再生し、戻り先カルーセルも用意する。 */
+    private fun playChannelCarousel(channel: ChannelSub) {
+        showLoading("${channel.name}\nの動画を読み込み中…")
+        DiagLog.log("round", "チャンネル再生開始 ${channel.name}")
+        YouTubeRepository.channelVideos(channel.url) { name, avatar, videos, error, _ ->
+            if (isFinishing || isDestroyed) return@channelVideos
+            if (error != null || videos.isEmpty()) {
+                showError(
+                    error?.summary ?: "動画が見つかりませんでした",
+                    "チャンネル再生: ${channel.name}",
+                    error?.detail ?: "",
+                ) { playChannelCarousel(channel) }
+            } else {
+                if (!name.isNullOrBlank()) {
+                    Store.refreshChannelInfo(this, channel.url, name, avatar)
+                }
+                val queueName = name ?: channel.name
+                showCarousel(videos, queueName = queueName)
+                startQueuePlayback(videos, queueName)
+            }
+        }
+    }
+
+    /** 登録チャンネル全般をまとめて再生する補助入口 (0.9.4)。 */
+    private fun playAllChannelsCarousel() {
+        val channels = Store.channels(this)
+        DiagLog.log("round", "登録チャンネル全般再生 ${channels.size}チャンネル")
+        if (channels.isEmpty()) {
+            showHome("登録チャンネルはまだありません")
+            return
+        }
+        showLoading("登録チャンネルの動画を集めています…")
+        YouTubeRepository.allChannelVideos(channels) { items, error, okChannels ->
+            if (isFinishing || isDestroyed) return@allChannelVideos
+            if (error != null || items.isEmpty()) {
+                showError(
+                    error?.summary ?: "動画を取得できませんでした",
+                    "登録チャンネル全般再生",
+                    error?.detail ?: "",
+                ) { playAllChannelsCarousel() }
+            } else {
+                DiagLog.log(
+                    "round",
+                    "登録チャンネル全般 ${items.size}件 " +
+                        "(成功${okChannels}/${channels.size}チャンネル)"
+                )
+                showCarousel(items, queueName = "登録チャンネル全般")
+                startQueuePlayback(items, "登録チャンネル全般")
+            }
+        }
+    }
+
+    /** キュー再生開始。シャッフルONなら開始曲もランダムに選ぶ。 */
+    private fun startQueuePlayback(videos: List<VideoItem>, queueName: String) {
+        if (videos.isEmpty()) return
+        val startIndex = if (Store.shuffle(this)) videos.indices.random() else 0
+        DiagLog.log(
+            "round",
+            "キュー再生開始 name=$queueName 件数=${videos.size} 開始index=$startIndex " +
+                "シャッフル=${if (Store.shuffle(this)) "ON" else "OFF"}"
+        )
+        playItem(
+            videos[startIndex], videos, queueName,
+            resumeMs = 0L, audioOnly = false, route = "登録チャンネル再生",
+        )
     }
 
     private fun startVoiceSearch() {

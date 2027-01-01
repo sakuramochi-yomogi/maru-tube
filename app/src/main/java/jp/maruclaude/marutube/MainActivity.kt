@@ -47,7 +47,7 @@ class MainActivity : Activity() {
     // 0.5: リスト表示モード (0.7で登録チャンネル/チャンネル動画/新着/検索履歴を追加)
     private enum class Mode {
         SEARCH, HISTORY, PLAYLISTS, PLAYLIST_ITEMS,
-        CHANNELS, CHANNEL_VIDEOS, LATEST, SEARCH_HISTORY,
+        CHANNELS, CHANNEL_VIDEOS, LATEST, ALL_CHANNELS, SEARCH_HISTORY,
     }
     private var mode = Mode.SEARCH
     private var historyEntries: List<HistoryEntry> = emptyList()
@@ -66,6 +66,8 @@ class MainActivity : Activity() {
     private var searchHistoryEntries: List<SearchHistoryEntry> = emptyList()
     private var musicSearchButtonRef: android.widget.Button? = null
     private var latestButton: android.widget.Button? = null
+    private var allChannelsButton: android.widget.Button? = null
+    private var playChannelButton: android.widget.Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -93,7 +95,7 @@ class MainActivity : Activity() {
             Mode.PLAYLIST_ITEMS -> currentPlaylist?.let { showPlaylistItems(it.id) }
             Mode.CHANNELS -> showChannels()
             Mode.SEARCH_HISTORY -> showSearchHistory()
-            Mode.SEARCH, Mode.CHANNEL_VIDEOS, Mode.LATEST -> {}
+            Mode.SEARCH, Mode.CHANNEL_VIDEOS, Mode.LATEST, Mode.ALL_CHANNELS -> {}
         }
     }
 
@@ -262,15 +264,37 @@ class MainActivity : Activity() {
         modeRow.addView(modeButton("登録") { showChannels() })
         root.addView(modeRow)
 
-        // 新着まとめ (0.7)。登録チャンネル表示中だけ出す。
-        latestButton = Ui.button(this, "🆕 登録チャンネルの新着まとめ", accent = true).apply {
+        // 新着まとめ / 登録チャンネル全般再生 (0.7、0.9.4)。
+        // 登録チャンネル表示中だけ出す。主役は各チャンネルの再生で、
+        // 全登録ミックスは補助の入口として並べる。
+        val channelActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 8f), 0, 0)
+        }
+        latestButton = Ui.button(this, "🆕 新着まとめ", accent = true).apply {
             visibility = View.GONE
             setOnClickListener { showLatest() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        }
+        allChannelsButton = Ui.button(this, "▶ 登録を全部再生", accent = true).apply {
+            visibility = View.GONE
+            setOnClickListener { playAllChannels() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        channelActionRow.addView(latestButton)
+        channelActionRow.addView(allChannelsButton)
+        root.addView(channelActionRow)
+
+        // チャンネル動画一覧から、そのチャンネルを続けて再生する (0.9.4)。
+        playChannelButton = Ui.button(this, "▶ このチャンネルを再生", accent = true).apply {
+            visibility = View.GONE
+            setOnClickListener { playCurrentChannel() }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
         }
-        root.addView(latestButton)
+        root.addView(playChannelButton)
 
         // 設定の折りたたみ (0.6): URL・画質・音声継続・通知・診断表示はここ
         val settingsToggle = Ui.button(this, "⚙ 設定").apply {
@@ -722,12 +746,12 @@ class MainActivity : Activity() {
     // ---- 0.5: 履歴・再生リスト表示 ----
 
     private fun refreshLatestButton() {
-        latestButton?.visibility =
-            if (mode == Mode.CHANNELS && Store.channels(this).isNotEmpty()) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+        val showChannelActions =
+            mode == Mode.CHANNELS && Store.channels(this).isNotEmpty()
+        latestButton?.visibility = if (showChannelActions) View.VISIBLE else View.GONE
+        allChannelsButton?.visibility = if (showChannelActions) View.VISIBLE else View.GONE
+        playChannelButton?.visibility =
+            if (mode == Mode.CHANNEL_VIDEOS && items.isNotEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun refreshPlaylistModeButtons() {
@@ -809,7 +833,7 @@ class MainActivity : Activity() {
             if (channelSubs.isEmpty()) {
                 "登録チャンネルはまだありません。検索結果やプレイヤーから登録できます"
             } else {
-                "登録チャンネル ${channelSubs.size}件 (タップで動画一覧、長押しで解除)"
+                "登録チャンネル ${channelSubs.size}件 (タップで動画一覧、長押しで再生/解除)"
             }
         )
         DiagLog.log("main", "登録チャンネル一覧 ${channelSubs.size}件")
@@ -888,6 +912,100 @@ class MainActivity : Activity() {
             refreshLoadMoreFooter()
             setStatus("新着まとめ ${latest.size}件 (成功${okChannels}/${channels.size}チャンネル、タップで再生)")
         }
+    }
+
+    /**
+     * 登録チャンネル全般をまとめて再生する (0.9.4、補助入口)。
+     * 各チャンネル直近20件を新着順の1キューにし、すぐ再生を始める。
+     */
+    private fun playAllChannels() {
+        val channels = Store.channels(this)
+        if (channels.isEmpty()) {
+            setStatus("登録チャンネルがありません")
+            return
+        }
+        progress.visibility = View.VISIBLE
+        setStatus("登録チャンネルの動画を集めています (${channels.size}件)…")
+        DiagLog.log("main", "登録チャンネル全般再生 ${channels.size}チャンネル")
+        YouTubeRepository.allChannelVideos(channels) { videos, error, okChannels ->
+            progress.visibility = View.GONE
+            if (error != null || videos.isEmpty()) {
+                setError(
+                    "登録チャンネル全般再生",
+                    error?.summary ?: "動画を取得できませんでした。時間を置いて再試行してください",
+                    error?.detail ?: "",
+                )
+                return@allChannelVideos
+            }
+            mode = Mode.ALL_CHANNELS
+            items = videos.toMutableList()
+            resultAdapter.notifyDataSetChanged()
+            refreshPlaylistModeButtons()
+            refreshLoadMoreFooter()
+            setStatus(
+                "登録チャンネル全般 ${videos.size}件 " +
+                    "(成功${okChannels}/${channels.size}チャンネル)"
+            )
+            startQueuePlayback(videos, "登録チャンネル全般")
+        }
+    }
+
+    /** 動画一覧表示中のチャンネルを、取得済み一覧のまま続けて再生する (0.9.4)。 */
+    private fun playCurrentChannel() {
+        val channel = currentChannel ?: return
+        if (items.isEmpty()) {
+            playChannel(channel)
+            return
+        }
+        DiagLog.log("main", "このチャンネルを再生 ${channel.name} ${items.size}件")
+        startQueuePlayback(items, channel.name)
+    }
+
+    /**
+     * 登録チャンネルを選んで、そのチャンネルの動画/曲を続けて再生する (0.9.4)。
+     * 一覧を開かずワンタップで流れるよう、取得できたらすぐ再生を始める。
+     */
+    private fun playChannel(channel: ChannelSub) {
+        currentChannel = channel
+        progress.visibility = View.VISIBLE
+        setStatus("${channel.name} の動画を読み込み中…")
+        DiagLog.log("main", "チャンネル再生開始 ${channel.name}")
+        YouTubeRepository.channelVideos(channel.url) { name, avatar, videos, error, hasNext ->
+            progress.visibility = View.GONE
+            if (error != null || videos.isEmpty()) {
+                setError(
+                    "チャンネル再生: ${channel.name}",
+                    "取得に失敗: " + (error?.summary ?: "動画が見つかりませんでした"),
+                    error?.detail ?: "",
+                )
+                return@channelVideos
+            }
+            if (!name.isNullOrBlank()) {
+                Store.refreshChannelInfo(this, channel.url, name, avatar)
+            }
+            mode = Mode.CHANNEL_VIDEOS
+            items = videos.toMutableList()
+            channelHasNext = hasNext
+            resultAdapter.notifyDataSetChanged()
+            refreshPlaylistModeButtons()
+            refreshLoadMoreFooter()
+            setStatus("${name ?: channel.name} ${videos.size}件を再生します")
+            startQueuePlayback(videos, name ?: channel.name)
+        }
+    }
+
+    /** キューを設定して再生開始。シャッフルONなら開始曲もランダムに選ぶ。 */
+    private fun startQueuePlayback(videos: List<VideoItem>, queueName: String) {
+        if (videos.isEmpty()) return
+        val startIndex = if (Store.shuffle(this)) videos.indices.random() else 0
+        PlayQueue.set(queueName, videos, startIndex)
+        val item = videos[startIndex]
+        DiagLog.log(
+            "main",
+            "キュー再生開始 name=$queueName 件数=${videos.size} 開始index=$startIndex " +
+                "シャッフル=${if (Store.shuffle(this)) "ON" else "OFF"}"
+        )
+        openPlayer(item.url, item.title, item.thumbnailUrl, route = "登録チャンネル再生")
     }
 
     private fun showSearchHistory() {
@@ -972,6 +1090,11 @@ class MainActivity : Activity() {
                 PlayQueue.set("新着まとめ", items, position)
                 openPlayer(item.url, item.title, item.thumbnailUrl)
             }
+            Mode.ALL_CHANNELS -> {
+                val item = items.getOrNull(position) ?: return
+                PlayQueue.set("登録チャンネル全般", items, position)
+                openPlayer(item.url, item.title, item.thumbnailUrl)
+            }
             Mode.SEARCH_HISTORY -> {
                 val entry = searchHistoryEntries.getOrNull(position) ?: return
                 Store.setMusicSearchOnly(this, entry.musicOnly)
@@ -985,7 +1108,7 @@ class MainActivity : Activity() {
 
     private fun onListItemLongClick(position: Int) {
         when (mode) {
-            Mode.SEARCH, Mode.CHANNEL_VIDEOS, Mode.LATEST -> {
+            Mode.SEARCH, Mode.CHANNEL_VIDEOS, Mode.LATEST, Mode.ALL_CHANNELS -> {
                 val item = items.getOrNull(position) ?: return
                 AlertDialog.Builder(this)
                     .setTitle(item.title)
@@ -1068,11 +1191,16 @@ class MainActivity : Activity() {
                 val channel = channelSubs.getOrNull(position) ?: return
                 AlertDialog.Builder(this)
                     .setTitle(channel.name)
-                    .setItems(arrayOf("動画一覧", "登録を解除")) { _, which ->
-                        if (which == 0) showChannelVideos(channel)
-                        else {
-                            Store.unsubscribe(this, channel.url)
-                            showChannels()
+                    .setItems(
+                        arrayOf("▶ このチャンネルを再生", "動画一覧", "登録を解除")
+                    ) { _, which ->
+                        when (which) {
+                            0 -> playChannel(channel)
+                            1 -> showChannelVideos(channel)
+                            else -> {
+                                Store.unsubscribe(this, channel.url)
+                                showChannels()
+                            }
                         }
                     }
                     .show()
