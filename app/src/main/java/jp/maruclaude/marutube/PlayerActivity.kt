@@ -334,6 +334,8 @@ class PlayerActivity : Activity() {
     private lateinit var loadingView: LinearLayout
     private lateinit var loadingLabel: TextView
     private lateinit var bufferingLabel: TextView
+    /** 丸画面用の小さな操作結果ラベル (0.9.6)。Toastは丸画面で巨大化するため使わない。 */
+    private var statusLabel: TextView? = null
     private lateinit var errorView: LinearLayout
     private lateinit var errorLabel: TextView
     private var lastErrorReport: String? = null
@@ -429,6 +431,7 @@ class PlayerActivity : Activity() {
     /** メニュー (コントロール) が表示中か (0.6.1 YouTube式タップ判定用)。 */
     private var overlayVisible = true
     private lateinit var volumeKeys: VolumeLongPress
+    private val hideStatusRunnable = Runnable { statusLabel?.visibility = View.GONE }
     private val hideOverlayRunnable = Runnable {
         // 一時停止中・終了時はメニューを出し続ける (0.6.1)
         if (player?.isPlaying == true && !userPaused) setOverlayVisible(false)
@@ -757,6 +760,27 @@ class PlayerActivity : Activity() {
         }
         overlay.addView(bufferingLabel, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
+        ))
+
+        // 操作結果 (シャッフル/リピート等) の小さなラベル (0.9.6)。
+        // 丸画面ではシステムToastが画面の大きな割合を占めて読めなかったため、
+        // 画面内の小さなピル表示に置き換える。メイン画面は従来通りToast。
+        statusLabel = Ui.label(this, "", 12f, bold = true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            background = Ui.roundedBg(Color.argb(210, 28, 28, 36), 16f, this@PlayerActivity)
+            setPadding(
+                Ui.dp(this@PlayerActivity, 12f), Ui.dp(this@PlayerActivity, 6f),
+                Ui.dp(this@PlayerActivity, 12f), Ui.dp(this@PlayerActivity, 6f),
+            )
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+        overlay.addView(statusLabel, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
         ))
 
@@ -2015,9 +2039,8 @@ class PlayerActivity : Activity() {
         }
 
         // ボタンの大きさ・文字 (丸画面は小さいチップ)
-        val buttonHeight = Ui.dp(this, if (round) 34f else 44f)
-        // 0.9.5: 丸画面の文字が大きくて読めない報告を受けて縮小
-        val buttonTextSize = if (round) 11f else 13.5f
+        val buttonHeight = Ui.dp(this, if (round) 36f else 44f)
+        val buttonTextSize = if (round) 12f else 13.5f
         val alpha = if (round) 0.92f else 1f
         listOf(
             qualityButton, backButton, addListButton,
@@ -2049,17 +2072,7 @@ class PlayerActivity : Activity() {
         seekBar?.visibility = if (round) View.GONE else View.VISIBLE
         arcView.visibility = if (round) View.VISIBLE else View.GONE
         timeLabel.gravity = if (round) Gravity.CENTER else Gravity.START
-        timeLabel.textSize = if (round) 11f else 13f
-        titleLabel.textSize = when {
-            round && audioOnlyMode -> 14.5f
-            round -> 13f
-            audioOnlyMode -> 18f
-            else -> 15f
-        }
-        metaLabel.textSize = if (round) 10.5f else 11.5f
-        bufferingLabel.textSize = if (round) 11.5f else 13f
-        centerIcon.textSize = if (round) 48f else 64f
-        diagLineView?.textSize = if (round) 9f else 10f
+        timeLabel.textSize = if (round) 11.5f else 13f
         timeLabel.setPadding(Ui.dp(this, if (round) 0f else 6f), 0, 0, 0)
 
         // 下部バーの位置と幅
@@ -2097,6 +2110,19 @@ class PlayerActivity : Activity() {
         }
         setBottom(bufferingLabel, Ui.dp(this, 16f), Ui.dp(this, 16f), bufferingBottom)
         setBottom(diagLineView, Ui.dp(this, 8f), Ui.dp(this, 8f), Ui.dp(this, 3f))
+        // 操作結果ラベルは下部コントロールのすぐ上、円の内側に収める (0.9.6)
+        statusLabel?.let { label ->
+            label.textSize = if (round) 12f else 13f
+            val params = label.layoutParams as? FrameLayout.LayoutParams
+            if (params != null) {
+                params.width = if (round) 300 else ViewGroup.LayoutParams.WRAP_CONTENT
+                params.setMargins(
+                    Ui.dp(this, 16f), 0, Ui.dp(this, 16f),
+                    if (round) 118 else Ui.dp(this, 190f),
+                )
+                label.layoutParams = params
+            }
+        }
 
         // 上部: タイトル/メタ/移行・全画面ボタン
         val titleParams = titleLabel.layoutParams as FrameLayout.LayoutParams
@@ -2109,7 +2135,7 @@ class PlayerActivity : Activity() {
                 val margin = (466 * 0.13f).toInt()
                 titleLabel.maxLines = 2
                 titleParams.setMargins(margin, margin, margin, 0)
-                metaParams.setMargins(margin, margin + Ui.dp(this, 38f), margin, 0)
+                metaParams.setMargins(margin, margin + Ui.dp(this, 44f), margin, 0)
                 transferParams?.setMargins(margin, margin, 0, 0)
             }
             fullscreen -> {
@@ -2143,9 +2169,9 @@ class PlayerActivity : Activity() {
         transferButton?.let {
             it.layoutParams = transferParams
             it.minHeight = 0
-            it.textSize = if (round) 11f else 13.5f
+            it.textSize = if (round) 12f else 13.5f
             (it.layoutParams as? FrameLayout.LayoutParams)?.height =
-                Ui.dp(this, if (round) 34f else 42f)
+                Ui.dp(this, if (round) 36f else 42f)
         }
         fullscreenButton?.let {
             it.layoutParams = fullscreenParams
@@ -2153,6 +2179,28 @@ class PlayerActivity : Activity() {
             it.textSize = 13.5f
             (it.layoutParams as? FrameLayout.LayoutParams)?.height = Ui.dp(this, 42f)
         }
+    }
+
+    /**
+     * 操作結果の短い表示 (0.9.6)。
+     * 丸画面ではToastが巨大化して「シャッフル」の文字が画面を占めたため、
+     * 画面内の小さなラベルで出す。メイン画面は従来通りToast。
+     */
+    private fun showPlayerMessage(text: String) {
+        if (!isRoundDisplay()) {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val label = statusLabel ?: run {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+            return
+        }
+        label.text = text
+        label.visibility = View.VISIBLE
+        label.bringToFront()
+        handler.removeCallbacks(hideStatusRunnable)
+        handler.postDelayed(hideStatusRunnable, 1_800)
+        DiagLog.log("player", "操作ラベル表示: $text")
     }
 
     private fun refreshShuffleRepeatButtons() {
@@ -2182,11 +2230,7 @@ class PlayerActivity : Activity() {
             "シャッフル切替 -> ${if (next) "ON" else "OFF"}" +
                 " キュー=${PlayQueue.name} index=${PlayQueue.index}/${PlayQueue.items.size}"
         )
-        Toast.makeText(
-            this,
-            if (next) "シャッフル再生ON" else "順番再生に戻しました",
-            Toast.LENGTH_SHORT,
-        ).show()
+        showPlayerMessage(if (next) "🔀 シャッフルON" else "順番再生")
         showOverlayTemporarily()
     }
 
@@ -2201,7 +2245,7 @@ class PlayerActivity : Activity() {
             "リピート切替 -> ${next.label}" +
                 " キュー=${PlayQueue.name} index=${PlayQueue.index}/${PlayQueue.items.size}"
         )
-        Toast.makeText(this, "リピート: ${next.label}", Toast.LENGTH_SHORT).show()
+        showPlayerMessage("🔁 リピート: ${next.label}")
         showOverlayTemporarily()
     }
 
@@ -2223,9 +2267,7 @@ class PlayerActivity : Activity() {
         // 音声のみへの出入りは一発切替ボタンで行う。
         if (audioOnlyMode) {
             lastVideoQuality = lastVideoQuality.nextVideo()
-            Toast.makeText(
-                this, "動画に戻したときの画質: ${lastVideoQuality.label}", Toast.LENGTH_SHORT
-            ).show()
+            showPlayerMessage("動画に戻したときの画質: ${lastVideoQuality.label}")
             DiagLog.log("player", "音声のみ中に動画画質設定 -> ${lastVideoQuality.label}")
             return
         }
@@ -2234,7 +2276,7 @@ class PlayerActivity : Activity() {
         Store.setQuality(this, quality)
         refreshQualityButton()
         DiagLog.log("player", "画質切替 -> ${quality.label} pos=${lastKnownPositionMs}ms")
-        Toast.makeText(this, "画質: ${quality.label}", Toast.LENGTH_SHORT).show()
+        showPlayerMessage("画質: ${quality.label}")
         resetRecovery("画質切替")
         loadDetail(manual = true, resumeMs = lastKnownPositionMs)
     }
@@ -2264,7 +2306,7 @@ class PlayerActivity : Activity() {
             "player",
             "音声のみ一発切替 -> ${quality.label} pos=${pos}ms"
         )
-        Toast.makeText(this, quality.label, Toast.LENGTH_SHORT).show()
+        showPlayerMessage(quality.label)
         resetRecovery("音声のみ切替")
         loadDetail(manual = true, resumeMs = pos.coerceAtLeast(0L))
     }
@@ -2315,7 +2357,7 @@ class PlayerActivity : Activity() {
             surfaceView.visibility = View.GONE
             backgroundThumb.alpha = 1f
             backgroundThumb.scaleType = ImageView.ScaleType.CENTER_CROP
-            titleLabel.textSize = if (isRoundDisplay()) 14.5f else 18f
+            titleLabel.textSize = 18f
             DiagLog.log("music", "Musicモード表示")
             // 一時停止で開く場合 (復元等) は通知/サービスも出さない (0.9.3)
             if (!userPaused && !pauseWhenReady && !suppressAutoplay) {
@@ -2324,7 +2366,7 @@ class PlayerActivity : Activity() {
         } else {
             surfaceView.visibility = View.VISIBLE
             backgroundThumb.alpha = 0.35f
-            titleLabel.textSize = if (isRoundDisplay()) 13f else 15f
+            titleLabel.textSize = 15f
             // 動画モードでも画面OFF継続がONならサービスは維持する (0.5.1統合)。
             // OFFの場合だけ止める。
             if (!Store.backgroundAudio(this)) AudioService.stop(this)
@@ -2401,11 +2443,9 @@ class PlayerActivity : Activity() {
                 "player",
                 "次へ ($reason) だが関連動画が" + if (relatedLoaded) "無い" else "読み込み中"
             )
-            Toast.makeText(
-                this,
-                if (relatedLoaded) "関連動画がありません" else "関連動画を読み込み中…",
-                Toast.LENGTH_SHORT,
-            ).show()
+            showPlayerMessage(
+                if (relatedLoaded) "関連動画がありません" else "関連動画を読み込み中…"
+            )
             flashIcon("🚫")
             return
         }
@@ -2455,7 +2495,7 @@ class PlayerActivity : Activity() {
         val prev = backStack.removeLastOrNull()
         if (prev == null) {
             DiagLog.log("player", "前へ ($reason) だが戻り先が無い")
-            Toast.makeText(this, "戻る動画がありません", Toast.LENGTH_SHORT).show()
+            showPlayerMessage("戻る動画がありません")
             flashIcon("🚫")
             return
         }
@@ -2531,15 +2571,15 @@ class PlayerActivity : Activity() {
     private fun toggleSubscribe() {
         val channel = currentChannel()
         if (channel == null) {
-            Toast.makeText(this, "チャンネル情報を取得中です", Toast.LENGTH_SHORT).show()
+            showPlayerMessage("チャンネル情報を取得中です")
             return
         }
         if (Store.isSubscribed(this, channel.url)) {
             Store.unsubscribe(this, channel.url)
-            Toast.makeText(this, "「${channel.name}」の登録を解除しました", Toast.LENGTH_SHORT).show()
+            showPlayerMessage("「${channel.name}」の登録を解除しました")
         } else {
             Store.subscribe(this, channel)
-            Toast.makeText(this, "「${channel.name}」を登録しました", Toast.LENGTH_SHORT).show()
+            showPlayerMessage("「${channel.name}」を登録しました")
         }
         refreshSubscribeButton()
         showOverlayTemporarily()
@@ -2555,18 +2595,20 @@ class PlayerActivity : Activity() {
                 if (which == lists.size) {
                     val created = Store.createPlaylist(this, "再生リスト${lists.size + 1}")
                     Store.addToPlaylist(this, created.id, item)
-                    Toast.makeText(this, "「${created.name}」に追加しました", Toast.LENGTH_SHORT).show()
+                    showPlayerMessage("「${created.name}」に追加しました")
                 } else {
                     val added = Store.addToPlaylist(this, lists[which].id, item)
-                    Toast.makeText(
-                        this,
-                        if (added) "「${lists[which].name}」に追加しました" else "既に入っています",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    showPlayerMessage(
+                        if (added) "「${lists[which].name}」に追加しました" else "既に入っています"
+                    )
                 }
             }
             .setNegativeButton("キャンセル", null)
             .show()
+            .also { dialog ->
+                // 丸画面ではダイアログの文字も巨大化するため小さくする (0.9.6)
+                if (isRoundDisplay()) Ui.shrinkDialogText(dialog, this)
+            }
     }
 
     // ---- 0.9: 外部操作 (MediaSession経由。音声コマンド・メディアボタン) ----
@@ -2955,7 +2997,7 @@ class PlayerActivity : Activity() {
             }.getOrNull()
             if (roundDisplay == null) {
                 DiagLog.log("player", "画面移行: 丸画面 (displayId=2) が無いため移れない ($reason)")
-                Toast.makeText(this, "丸画面が見つかりません", Toast.LENGTH_SHORT).show()
+                showPlayerMessage("丸画面が見つかりません")
                 return
             }
         }
@@ -2963,7 +3005,7 @@ class PlayerActivity : Activity() {
         val sess = session
         if (sess == null || player == null) {
             DiagLog.log("player", "画面移行: セッションが無いため移れない ($reason)")
-            Toast.makeText(this, "再生中のみ移れます", Toast.LENGTH_SHORT).show()
+            showPlayerMessage("再生中のみ移れます")
             return
         }
         sess.transferring = true

@@ -171,43 +171,6 @@ class RoundActivity : Activity() {
         nowPlayingToggle?.text = if (snap.isPlaying || snap.playWhenReady) "⏸" else "▶"
     }
 
-    /**
-     * 丸画面の文字を一括で小さくする (0.9.5)。
-     * 実機報告「文字が大きすぎて何が書いてあるか分からない」への対応で、
-     * ボタン・見出し・本文を466x466で読める大きさへ寄せる。
-     * メイン画面の文字には触らない。
-     */
-    private fun shrinkRoundText(root: View) {
-        val scaledDensity = resources.displayMetrics.scaledDensity
-        fun visit(view: View) {
-            when (view) {
-                is Button -> {
-                    val isMic = view.text?.contains("音声検索") == true
-                    view.textSize = if (isMic) 15f else 12f
-                    if (!isMic) {
-                        view.minHeight = Ui.dp(this, 40f)
-                        view.setPadding(
-                            Ui.dp(this, 4f), 0, Ui.dp(this, 4f), 0
-                        )
-                    }
-                }
-                is TextView -> {
-                    val currentSp = view.textSize / scaledDensity
-                    view.textSize = when {
-                        currentSp >= 19f -> 17f
-                        currentSp >= 17f -> 16f
-                        currentSp > 13f -> 13f
-                        else -> currentSp
-                    }
-                }
-            }
-            if (view is ViewGroup) {
-                for (i in 0 until view.childCount) visit(view.getChildAt(i))
-            }
-        }
-        visit(root)
-    }
-
     override fun onPause() {
         DiagLog.log("round", "RoundActivity onPause")
         PlayerActivity.removeNowPlayingListener(nowPlayingListener)
@@ -393,7 +356,6 @@ class RoundActivity : Activity() {
         column.addView(Ui.diagLine(this).apply {
             setPadding(0, Ui.dp(this@RoundActivity, 10f), 0, 0)
         })
-        shrinkRoundText(column)
         container.addView(column)
         refreshNowPlayingStrip()
     }
@@ -411,7 +373,6 @@ class RoundActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, Ui.dp(this@RoundActivity, 12f), 0, 0)
         })
-        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -449,7 +410,6 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
         })
-        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -586,7 +546,6 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 12f) }
         })
-        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -804,7 +763,6 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
         })
-        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -968,16 +926,16 @@ class CarouselView(
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Ui.TEXT
         // 0.9.5: 丸画面で大きすぎて読めない報告を受けて縮小
-        textSize = Ui.dp(context, 13.5f).toFloat()
+        textSize = Ui.dp(context, 16f).toFloat()
         typeface = android.graphics.Typeface.DEFAULT_BOLD
     }
     private val metaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Ui.MUTED
-        textSize = Ui.dp(context, 11f).toFloat()
+        textSize = Ui.dp(context, 12.5f).toFloat()
     }
     private val countPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Ui.MUTED
-        textSize = Ui.dp(context, 10f).toFloat()
+        textSize = Ui.dp(context, 11f).toFloat()
         textAlign = Paint.Align.CENTER
     }
 

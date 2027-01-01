@@ -135,7 +135,66 @@ object Ui {
     fun copyToClipboard(context: Context, label: String, text: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-        Toast.makeText(context, "コピーしました", Toast.LENGTH_SHORT).show()
+        // 丸画面では通常Toastが巨大化して読めないため、小さな表示にする (0.9.6)。
+        val onRound = (context as? Activity)?.display?.displayId ==
+            RoundLaunch.ROUND_DISPLAY_ID
+        if (onRound) {
+            showSmallRoundToast(context, "コピーしました")
+        } else {
+            Toast.makeText(context, "コピーしました", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * 丸画面用の一時表示 (0.9.6)。通常Toastは丸画面で巨大化するため、
+     * 文字サイズを指定した小さなピル表示を出す。
+     */
+    fun showSmallRoundToast(context: Context, text: String) {
+        runCatching {
+            val view = label(context, text, 12f, bold = true).apply {
+                gravity = Gravity.CENTER
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                background = roundedBg(Color.argb(220, 28, 28, 36), 16f, context)
+                setPadding(dp(context, 14f), dp(context, 7f), dp(context, 14f), dp(context, 7f))
+            }
+            @Suppress("DEPRECATION")
+            Toast(context).apply {
+                duration = Toast.LENGTH_SHORT
+                this.view = view
+                setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, dp(context, 72f))
+            }.show()
+        }.onFailure {
+            Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 丸画面ダイアログの文字を小さくする (0.9.6)。メイン画面では呼ばない。 */
+    fun shrinkDialogText(dialog: android.app.AlertDialog, context: Context) {
+        runCatching {
+            fun visit(view: View) {
+                if (view is TextView) {
+                    val currentSp = view.textSize / context.resources.displayMetrics.scaledDensity
+                    view.textSize = when {
+                        currentSp >= 18f -> 15f
+                        currentSp >= 15f -> 13f
+                        else -> currentSp
+                    }
+                    view.maxLines = 2
+                    view.ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                if (view is android.view.ViewGroup) {
+                    for (i in 0 until view.childCount) visit(view.getChildAt(i))
+                }
+            }
+            dialog.window?.decorView?.let { visit(it) }
+            dialog.listView?.let { visit(it) }
+            listOf(
+                android.content.DialogInterface.BUTTON_POSITIVE,
+                android.content.DialogInterface.BUTTON_NEGATIVE,
+                android.content.DialogInterface.BUTTON_NEUTRAL,
+            ).forEach { which -> dialog.getButton(which)?.textSize = 13f }
+        }
     }
 
     /** コピー用エラー報告: 版・画面情報・発生操作・例外チェーンを含む。 */

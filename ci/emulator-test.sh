@@ -76,11 +76,19 @@ if [ -f "$ROUND_KT" ]; then
   if grep -q "nowPlaying" "$PLAYER_KT" && \
      grep -q "stopFromBar" "$PLAYER_KT" && \
      grep -q "refreshNowPlayingBar" "$MAIN_KT" && \
-     grep -q "refreshNowPlayingStrip" "$ROUND_KT" && \
-     grep -q "shrinkRoundText" "$ROUND_KT"; then
+     grep -q "refreshNowPlayingStrip" "$ROUND_KT"; then
     echo "now-playing sync wiring OK (static check)"
   else
     echo "::error::now-playing sync wiring check failed"
+    exit 1
+  fi
+  # 0.9.6: 丸画面プレイヤーの操作ラベル (Toast巨大化対策) を確認する。
+  if grep -q "showPlayerMessage" "$PLAYER_KT" && \
+     grep -q "statusLabel" "$PLAYER_KT" && \
+     grep -q "シャッフルON" "$PLAYER_KT"; then
+    echo "round player status label wiring OK (static check)"
+  else
+    echo "::error::round player status label wiring check failed"
     exit 1
   fi
 fi
