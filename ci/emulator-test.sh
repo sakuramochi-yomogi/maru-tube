@@ -71,6 +71,18 @@ if [ -f "$ROUND_KT" ]; then
     echo "::error::channel fallback and per-channel play wiring check failed"
     exit 1
   fi
+  # 0.9.5: メイン/丸の再生中表示と停止の連動、丸画面の文字縮小の
+  # 再発防止をソースで確認する (エミュレータでは丸画面が無いため)。
+  if grep -q "nowPlaying" "$PLAYER_KT" && \
+     grep -q "stopFromBar" "$PLAYER_KT" && \
+     grep -q "refreshNowPlayingBar" "$MAIN_KT" && \
+     grep -q "refreshNowPlayingStrip" "$ROUND_KT" && \
+     grep -q "shrinkRoundText" "$ROUND_KT"; then
+    echo "now-playing sync wiring OK (static check)"
+  else
+    echo "::error::now-playing sync wiring check failed"
+    exit 1
+  fi
 fi
 
 dump_ui() {

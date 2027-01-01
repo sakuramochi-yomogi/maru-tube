@@ -8,10 +8,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 > 非公式クライアントです。ライセンスは GPL-3.0-or-later (`LICENSE` 参照)。
 > NewPipeExtractor (GPL-3.0-or-later) を利用しています。
 >
-> 最新APK: [`releases/maru-tube-0.9.4.apk`](releases/maru-tube-0.9.4.apk)
+> 最新APK: [`releases/maru-tube-0.9.5.apk`](releases/maru-tube-0.9.5.apk)
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.9.4 (動画タブが無いチャンネルの代替取得、チャンネル単位の連続再生)
+- 現在の版: 0.9.5 (丸画面の文字縮小、メイン/丸の再生中表示と停止の連動)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
 ## できること (0.1〜)

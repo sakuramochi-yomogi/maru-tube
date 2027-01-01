@@ -157,6 +157,23 @@ object TubeMediaSession {
         }
         publishMetadata()
         publishQueue()
+        // 0.9.5: セッションタップで再生中プレイヤーを引き継いで開けるよう、
+        // 現在の曲のIntentへ更新する (extras無し起動で空画面になるのを防ぐ)
+        val ctx = appContext
+        val sess = session
+        if (ctx != null && sess != null) {
+            val target = PlayerActivity.openNowPlayingIntent(ctx)
+                ?: Intent(ctx, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching {
+                sess.setSessionActivity(
+                    PendingIntent.getActivity(
+                        ctx, 3, target,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                )
+            }
+        }
     }
 
     private fun publishMetadata() {

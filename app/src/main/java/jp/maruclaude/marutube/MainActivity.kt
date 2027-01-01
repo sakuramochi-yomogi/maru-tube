@@ -8,6 +8,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Outline
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -68,6 +70,19 @@ class MainActivity : Activity() {
     private var latestButton: android.widget.Button? = null
     private var allChannelsButton: android.widget.Button? = null
     private var playChannelButton: android.widget.Button? = null
+    // 0.9.5: 再生中バー (丸画面・裏再生と連動)
+    private var nowPlayingBar: LinearLayout? = null
+    private var nowPlayingTitle: TextView? = null
+    private var nowPlayingState: TextView? = null
+    private var nowPlayingToggle: android.widget.Button? = null
+    private val nowPlayingHandler = Handler(Looper.getMainLooper())
+    private val nowPlayingListener: () -> Unit = { refreshNowPlayingBar() }
+    private val nowPlayingTicker = object : Runnable {
+        override fun run() {
+            refreshNowPlayingBar()
+            nowPlayingHandler.postDelayed(this, 500)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,6 +99,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        PlayerActivity.addNowPlayingListener(nowPlayingListener)
+        nowPlayingHandler.removeCallbacks(nowPlayingTicker)
+        nowPlayingHandler.post(nowPlayingTicker)
+        refreshNowPlayingBar()
         CrashLog.currentScreen = "メイン画面"
         DiagLog.log("main", "onResume ${DiagLog.displayInfo(this)}")
         if (::qualityLabel.isInitialized) updateQualityLabel()
@@ -101,7 +120,43 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         DiagLog.log("main", "onPause")
+        PlayerActivity.removeNowPlayingListener(nowPlayingListener)
+        nowPlayingHandler.removeCallbacks(nowPlayingTicker)
         super.onPause()
+    }
+
+    /**
+     * 再生中バーの表示更新 (0.9.5)。丸画面・裏再生の状態をそのまま出し、
+     * メイン画面から一時停止・停止・次曲・プレイヤーを開くことができる。
+     * ボタンを押さなくても onResume と状態変化で自動で追随する。
+     */
+    private fun refreshNowPlayingBar() {
+        val bar = nowPlayingBar ?: return
+        val snap = PlayerActivity.nowPlaying
+        if (snap == null) {
+            if (bar.visibility != View.GONE) {
+                bar.visibility = View.GONE
+                DiagLog.log("sync", "メイン再生中バー非表示 (再生なし)")
+            }
+            return
+        }
+        if (bar.visibility != View.VISIBLE) {
+            bar.visibility = View.VISIBLE
+            DiagLog.log(
+                "sync",
+                "メイン再生中バー表示 ${snap.stateLabel} ownerDisplay=${snap.ownerDisplayId}"
+            )
+        }
+        nowPlayingTitle?.text = snap.title.ifBlank { "(タイトル取得中)" }
+        val pos = formatDuration(snap.positionMs / 1000)
+        val dur = if (snap.durationMs > 0) formatDuration(snap.durationMs / 1000) else "--:--"
+        nowPlayingState?.text = buildString {
+            append(snap.stateLabel)
+            if (snap.uploader.isNotBlank()) append(" ・ ").append(snap.uploader)
+            append(" ・ ").append(pos).append(" / ").append(dur)
+            if (snap.audioOnly) append(" ・ 音声のみ")
+        }
+        nowPlayingToggle?.text = if (snap.isPlaying || snap.playWhenReady) "⏸" else "▶"
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -514,6 +569,69 @@ class MainActivity : Activity() {
             })
         }
         root.addView(listView)
+
+        // 再生中バー (0.9.5): 丸画面・裏再生と連動し、ここから止められる。
+        // 以前は丸画面で再生中にメインを開いても再生中表示が無く、
+        // 止めるにはプレイヤーを開き直す必要があった。
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = Ui.roundedBg(Ui.SURFACE, 14f, this@MainActivity)
+            setPadding(pad, Ui.dp(this@MainActivity, 8f), pad, Ui.dp(this@MainActivity, 8f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = Ui.dp(this@MainActivity, 8f)
+                bottomMargin = Ui.dp(this@MainActivity, 10f)
+            }
+        }
+        nowPlayingTitle = Ui.label(this, "", 14f, bold = true).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        bar.addView(nowPlayingTitle)
+        nowPlayingState = Ui.label(this, "", 12f, Ui.MUTED).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        bar.addView(nowPlayingState)
+        val barButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 6f), 0, 0)
+        }
+        nowPlayingToggle = Ui.button(this, "⏸", accent = true).apply {
+            contentDescription = "再生/一時停止"
+            setOnClickListener { PlayerActivity.toggleFromBar("メイン再生中バー") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        }
+        barButtons.addView(nowPlayingToggle)
+        barButtons.addView(Ui.button(this, "⏹ 停止").apply {
+            setOnClickListener { PlayerActivity.stopFromBar("メイン再生中バー") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        })
+        barButtons.addView(Ui.button(this, "⏭ 次").apply {
+            setOnClickListener { PlayerActivity.nextFromBar("メイン再生中バー") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@MainActivity, 6f) }
+        })
+        barButtons.addView(Ui.button(this, "開く").apply {
+            setOnClickListener {
+                val snap = PlayerActivity.nowPlaying ?: return@setOnClickListener
+                DiagLog.log("sync", "メイン再生中バーからプレイヤーを開く")
+                // 引き継ぎで開くため再生状態は変えない (0.9.3維持)
+                openPlayer(
+                    snap.url, snap.title, snap.thumbnailUrl, snap.positionMs,
+                    route = "画面移行", playOnOpen = false,
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        bar.addView(barButtons)
+        nowPlayingBar = bar
+        root.addView(bar)
+        refreshNowPlayingBar()
         return root
     }
 
@@ -657,6 +775,7 @@ class MainActivity : Activity() {
     private fun openPlayer(
         url: String, title: String?, thumbnailUrl: String?, resumeMs: Long = 0L,
         route: String = "メイン画面タップ",
+        playOnOpen: Boolean = true,
     ) {
         DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)} resume=${resumeMs}ms")
         // 既存プレイヤーの終了待ち等で開くまで間がある場合も、タップが
@@ -675,7 +794,7 @@ class MainActivity : Activity() {
                     putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
                     putExtra(PlayerActivity.EXTRA_CONTINUE, true)
                     // 一覧タップは再生の意思表示。一時停止/終了状態でも再生する (0.9)
-                    putExtra(PlayerActivity.EXTRA_PLAY_ON_OPEN, true)
+                    putExtra(PlayerActivity.EXTRA_PLAY_ON_OPEN, playOnOpen)
                     putExtra(PlayerActivity.EXTRA_LAUNCH_ROUTE, route)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }

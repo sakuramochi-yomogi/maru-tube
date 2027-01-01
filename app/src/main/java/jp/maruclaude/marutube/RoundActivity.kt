@@ -11,6 +11,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -52,6 +54,18 @@ class RoundActivity : Activity() {
     private var carousel: CarouselView? = null
     private lateinit var volumeKeys: VolumeLongPress
     private var lastQuery: String = ""
+    // 0.9.5: 丸画面ホームの再生中表示 (裏再生・メイン再生と連動)
+    private var nowPlayingStrip: LinearLayout? = null
+    private var nowPlayingTitle: TextView? = null
+    private var nowPlayingToggle: Button? = null
+    private val nowPlayingHandler = Handler(Looper.getMainLooper())
+    private val nowPlayingListener: () -> Unit = { refreshNowPlayingStrip() }
+    private val nowPlayingTicker = object : Runnable {
+        override fun run() {
+            refreshNowPlayingStrip()
+            nowPlayingHandler.postDelayed(this, 500)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,10 +142,76 @@ class RoundActivity : Activity() {
         Ui.fullscreen(this)
         Ui.forceRoundWindow(this)
         DiagLog.log("round", "RoundActivity onResume ${DiagLog.displayInfo(this)}")
+        PlayerActivity.addNowPlayingListener(nowPlayingListener)
+        nowPlayingHandler.removeCallbacks(nowPlayingTicker)
+        nowPlayingHandler.post(nowPlayingTicker)
+        refreshNowPlayingStrip()
+    }
+
+    /** 丸画面ホームの再生中表示を更新する (0.9.5)。 */
+    private fun refreshNowPlayingStrip() {
+        val strip = nowPlayingStrip ?: return
+        val snap = PlayerActivity.nowPlaying
+        if (snap == null) {
+            if (strip.visibility != View.GONE) {
+                strip.visibility = View.GONE
+                DiagLog.log("sync", "丸画面再生中表示を非表示 (再生なし)")
+            }
+            return
+        }
+        if (strip.visibility != View.VISIBLE) {
+            strip.visibility = View.VISIBLE
+            DiagLog.log(
+                "sync",
+                "丸画面再生中表示 ${snap.stateLabel} ownerDisplay=${snap.ownerDisplayId}"
+            )
+        }
+        nowPlayingTitle?.text =
+            "${snap.stateLabel}: ${snap.title.ifBlank { "(タイトル取得中)" }}"
+        nowPlayingToggle?.text = if (snap.isPlaying || snap.playWhenReady) "⏸" else "▶"
+    }
+
+    /**
+     * 丸画面の文字を一括で小さくする (0.9.5)。
+     * 実機報告「文字が大きすぎて何が書いてあるか分からない」への対応で、
+     * ボタン・見出し・本文を466x466で読める大きさへ寄せる。
+     * メイン画面の文字には触らない。
+     */
+    private fun shrinkRoundText(root: View) {
+        val scaledDensity = resources.displayMetrics.scaledDensity
+        fun visit(view: View) {
+            when (view) {
+                is Button -> {
+                    val isMic = view.text?.contains("音声検索") == true
+                    view.textSize = if (isMic) 15f else 12f
+                    if (!isMic) {
+                        view.minHeight = Ui.dp(this, 40f)
+                        view.setPadding(
+                            Ui.dp(this, 4f), 0, Ui.dp(this, 4f), 0
+                        )
+                    }
+                }
+                is TextView -> {
+                    val currentSp = view.textSize / scaledDensity
+                    view.textSize = when {
+                        currentSp >= 19f -> 17f
+                        currentSp >= 17f -> 16f
+                        currentSp > 13f -> 13f
+                        else -> currentSp
+                    }
+                }
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) visit(view.getChildAt(i))
+            }
+        }
+        visit(root)
     }
 
     override fun onPause() {
         DiagLog.log("round", "RoundActivity onPause")
+        PlayerActivity.removeNowPlayingListener(nowPlayingListener)
+        nowPlayingHandler.removeCallbacks(nowPlayingTicker)
         super.onPause()
     }
 
@@ -171,7 +251,66 @@ class RoundActivity : Activity() {
                 setPadding(0, Ui.dp(this@RoundActivity, 6f), 0, 0)
             })
         }
-        val micSize = Ui.dp(this, 104f)
+        // 再生中表示 (0.9.5): 裏再生・メイン再生中でも丸画面ホームから
+        // 状態が見えて、一時停止・停止・次曲・プレイヤーを開くことができる。
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = Ui.roundedBg(Ui.SURFACE, 14f, this@RoundActivity)
+            setPadding(
+                Ui.dp(this@RoundActivity, 10f), Ui.dp(this@RoundActivity, 6f),
+                Ui.dp(this@RoundActivity, 10f), Ui.dp(this@RoundActivity, 6f),
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@RoundActivity, 10f) }
+        }
+        nowPlayingTitle = Ui.label(this, "", 12f, bold = true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        strip.addView(nowPlayingTitle)
+        val stripButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@RoundActivity, 4f), 0, 0)
+        }
+        nowPlayingToggle = Ui.button(this, "⏸", accent = true).apply {
+            contentDescription = "再生/一時停止"
+            setOnClickListener { PlayerActivity.toggleFromBar("丸画面再生中表示") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        }
+        stripButtons.addView(nowPlayingToggle)
+        stripButtons.addView(Ui.button(this, "⏹ 停止").apply {
+            setOnClickListener { PlayerActivity.stopFromBar("丸画面再生中表示") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        })
+        stripButtons.addView(Ui.button(this, "⏭ 次").apply {
+            setOnClickListener { PlayerActivity.nextFromBar("丸画面再生中表示") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = Ui.dp(this@RoundActivity, 6f) }
+        })
+        stripButtons.addView(Ui.button(this, "開く").apply {
+            setOnClickListener {
+                val intent = PlayerActivity.openNowPlayingIntent(this@RoundActivity)
+                    ?: return@setOnClickListener
+                DiagLog.log("sync", "丸画面再生中表示からプレイヤーを開く")
+                val onRound = runCatching { display?.displayId }.getOrNull() ==
+                    RoundLaunch.ROUND_DISPLAY_ID
+                runCatching {
+                    if (onRound) startActivity(intent, RoundLaunch.options().toBundle())
+                    else startActivity(intent)
+                }.onFailure { runCatching { startActivity(intent) } }
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        strip.addView(stripButtons)
+        nowPlayingStrip = strip
+        column.addView(strip)
+        refreshNowPlayingStrip()
+        val micSize = Ui.dp(this, if (PlayerActivity.nowPlaying != null) 80f else 104f)
         val mic = Button(this).apply {
             text = "🎤\n音声検索"
             textSize = 18f
@@ -254,7 +393,9 @@ class RoundActivity : Activity() {
         column.addView(Ui.diagLine(this).apply {
             setPadding(0, Ui.dp(this@RoundActivity, 10f), 0, 0)
         })
+        shrinkRoundText(column)
         container.addView(column)
+        refreshNowPlayingStrip()
     }
 
     private fun showLoading(text: String) {
@@ -270,6 +411,7 @@ class RoundActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, Ui.dp(this@RoundActivity, 12f), 0, 0)
         })
+        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -307,6 +449,7 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
         })
+        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -443,6 +586,7 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 12f) }
         })
+        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -660,6 +804,7 @@ class RoundActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = Ui.dp(this@RoundActivity, 8f) }
         })
+        shrinkRoundText(column)
         container.addView(column)
     }
 
@@ -822,16 +967,17 @@ class CarouselView(
     private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.SURFACE }
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Ui.TEXT
-        textSize = Ui.dp(context, 16f).toFloat()
+        // 0.9.5: 丸画面で大きすぎて読めない報告を受けて縮小
+        textSize = Ui.dp(context, 13.5f).toFloat()
         typeface = android.graphics.Typeface.DEFAULT_BOLD
     }
     private val metaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Ui.MUTED
-        textSize = Ui.dp(context, 12.5f).toFloat()
+        textSize = Ui.dp(context, 11f).toFloat()
     }
     private val countPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Ui.MUTED
-        textSize = Ui.dp(context, 11f).toFloat()
+        textSize = Ui.dp(context, 10f).toFloat()
         textAlign = Paint.Align.CENTER
     }
 
@@ -874,7 +1020,7 @@ class CarouselView(
         drawCircularThumb(canvas, item, cx, thumbCy, thumbR)
 
         // タイトル (最大2行、安全域幅)
-        val textWidth = (safe * 0.96f).toInt()
+        val textWidth = (safe * 0.92f).toInt()
         val titleLayout = StaticLayout.Builder
             .obtain(item.title, 0, item.title.length, titlePaint, textWidth)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
@@ -893,8 +1039,9 @@ class CarouselView(
             if (item.isShort) append("  Shorts")
         }
         metaPaint.textAlign = Paint.Align.CENTER
+        val metaText = if (meta.length > 30) meta.take(29) + "…" else meta
         canvas.drawText(
-            meta, cx,
+            metaText, cx,
             thumbCy + thumbR + Ui.dp(context, 10f) + titleLayout.height + Ui.dp(context, 18f),
             metaPaint,
         )

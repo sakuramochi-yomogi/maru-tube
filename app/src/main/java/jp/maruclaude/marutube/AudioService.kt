@@ -29,8 +29,16 @@ class AudioService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 DiagLog.log("music", "通知から停止要求")
-                onStopRequest?.invoke()
+                // 0.9.5: 所有画面のコールバックが無い場合もセッションを
+                // 直接止める (通知の停止が効かない経路を無くす)
+                val callback = onStopRequest
+                if (callback != null) callback.invoke()
+                else PlayerActivity.stopFromBar("通知")
                 stopSelf()
+            }
+            ACTION_PAUSE -> {
+                DiagLog.log("music", "通知から一時停止要求")
+                PlayerActivity.pauseFromBar("通知")
             }
             else -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE) ?: "まるチューブ"
@@ -67,10 +75,20 @@ class AudioService : Service() {
             Intent(this, AudioService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        // 0.9.5: 通知タップは再生中プレイヤーを引き継いで開く。
+        // 以前はextras無しのPlayerActivity起動で、画面が消えていると
+        // 空のプレイヤーが開いて止められなかった。取れない場合は
+        // メイン画面 (再生中バー付き) を開く。
+        val openTarget = PlayerActivity.openNowPlayingIntent(this)
+            ?: Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val openIntent = PendingIntent.getActivity(
-            this, 2,
-            Intent(this, PlayerActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            this, 2, openTarget,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val pauseIntent = PendingIntent.getService(
+            this, 4,
+            Intent(this, AudioService::class.java).setAction(ACTION_PAUSE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = Notification.Builder(this, CHANNEL_ID)
@@ -87,6 +105,11 @@ class AudioService : Service() {
             .setContentIntent(openIntent)
             .addAction(
                 Notification.Action.Builder(
+                    android.R.drawable.ic_media_pause, "一時停止", pauseIntent
+                ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
                     android.R.drawable.ic_media_pause, "停止", stopIntent
                 ).build()
             )
@@ -97,7 +120,7 @@ class AudioService : Service() {
             builder.setStyle(
                 Notification.MediaStyle()
                     .setMediaSession(token)
-                    .setShowActionsInCompactView(0)
+                    .setShowActionsInCompactView(0, 1)
             )
         }
         val notification = builder.build()
@@ -122,6 +145,7 @@ class AudioService : Service() {
         private const val CHANNEL_ID = "audio_playback"
         private const val NOTIFICATION_ID = 1001
         const val ACTION_STOP = "jp.maruclaude.marutube.STOP_AUDIO"
+        const val ACTION_PAUSE = "jp.maruclaude.marutube.PAUSE_AUDIO"
         const val EXTRA_TITLE = "title"
         const val EXTRA_ARTIST = "artist"
         const val EXTRA_PLAYING = "playing"
@@ -182,6 +206,11 @@ class AudioService : Service() {
         fun stop(context: Context) {
             if (!running) return
             runCatching { context.stopService(Intent(context, AudioService::class.java)) }
+        }
+
+        /** 所有画面が無い停止経路用 (0.9.5)。 */
+        fun stopSelfIfRunning() {
+            runCatching { instance?.stopSelf() }
         }
     }
 }

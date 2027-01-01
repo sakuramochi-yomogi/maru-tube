@@ -116,6 +116,175 @@ class PlayerActivity : Activity() {
 
         private var session: Session? = null
 
+        /**
+         * 再生中スナップショット (0.9.5)。メイン画面・丸画面ホーム・通知が
+         * ボタンを押さなくても現在の曲と状態を表示し、止められるように、
+         * プレイヤー所有画面が状態変化のたびにここへ公開する。
+         * 以前は再生状態がPlayerActivityの中だけにあり、丸画面で再生中に
+         * メイン画面を開いても再生中表示が無く、止める導線が無かった。
+         */
+        data class NowPlaying(
+            val url: String,
+            val title: String,
+            val uploader: String,
+            val thumbnailUrl: String?,
+            val isPlaying: Boolean,
+            val playWhenReady: Boolean,
+            val userPaused: Boolean,
+            val positionMs: Long,
+            val durationMs: Long,
+            val audioOnly: Boolean,
+            val ownerDisplayId: Int,
+        ) {
+            val stateLabel: String
+                get() = when {
+                    isPlaying -> "再生中"
+                    playWhenReady -> "読み込み中"
+                    else -> "一時停止中"
+                }
+        }
+
+        @Volatile
+        var nowPlaying: NowPlaying? = null
+            private set
+
+        private val nowPlayingListeners = mutableSetOf<() -> Unit>()
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun addNowPlayingListener(listener: () -> Unit) {
+            synchronized(nowPlayingListeners) { nowPlayingListeners.add(listener) }
+        }
+
+        fun removeNowPlayingListener(listener: () -> Unit) {
+            synchronized(nowPlayingListeners) { nowPlayingListeners.remove(listener) }
+        }
+
+        private fun publishNowPlaying(snapshot: NowPlaying?) {
+            val prev = nowPlaying
+            nowPlaying = snapshot
+            if (prev?.url != snapshot?.url ||
+                prev?.isPlaying != snapshot?.isPlaying ||
+                prev?.userPaused != snapshot?.userPaused
+            ) {
+                DiagLog.log(
+                    "sync",
+                    "再生状態同期 " + (snapshot?.let {
+                        "${it.stateLabel} pos=${it.positionMs}ms ownerDisplay=${it.ownerDisplayId}"
+                    } ?: "なし (停止/終了)")
+                )
+            }
+            val listeners = synchronized(nowPlayingListeners) { nowPlayingListeners.toList() }
+            if (listeners.isEmpty()) return
+            mainHandler.post { listeners.forEach { runCatching { it() } } }
+        }
+
+        private fun ownerActivity(): PlayerActivity? =
+            session?.owner?.takeIf { !it.isDestroyed }
+
+        /** メイン/丸の再生中バー・通知からの再生/一時停止 (0.9.5)。 */
+        fun toggleFromBar(source: String) {
+            DiagLog.log("sync", "再生中バー操作: 再生/一時停止 ($source)")
+            val owner = ownerActivity()
+            if (owner != null) {
+                owner.runOnUiThread { owner.mediaTogglePlayPause() }
+                return
+            }
+            val exo = session?.player ?: return
+            mainHandler.post {
+                if (runCatching { exo.isPlaying || exo.playWhenReady }.getOrDefault(false)) {
+                    runCatching { exo.pause() }
+                    session?.userPaused = true
+                } else {
+                    runCatching { exo.play() }
+                    session?.userPaused = false
+                }
+                publishFromSession()
+            }
+        }
+
+        /** メイン/丸の再生中バー・通知からの停止 (0.9.5)。確実に止める。 */
+        fun stopFromBar(source: String) {
+            DiagLog.log("sync", "再生中バー操作: 停止 ($source)")
+            val owner = ownerActivity()
+            if (owner != null) {
+                owner.runOnUiThread { owner.mediaStop() }
+                return
+            }
+            // 所有画面が消えていてもセッションのプレイヤーは直接止める
+            mainHandler.post {
+                runCatching { session?.player?.pause() }
+                session?.userPaused = true
+                AudioService.stopSelfIfRunning()
+                publishNowPlaying(null)
+            }
+        }
+
+        fun pauseFromBar(source: String) {
+            DiagLog.log("sync", "再生中バー操作: 一時停止 ($source)")
+            val owner = ownerActivity()
+            if (owner != null) {
+                owner.runOnUiThread { owner.mediaPause() }
+                return
+            }
+            mainHandler.post {
+                runCatching { session?.player?.pause() }
+                session?.userPaused = true
+                publishFromSession()
+            }
+        }
+
+        fun nextFromBar(source: String) {
+            DiagLog.log("sync", "再生中バー操作: 次へ ($source)")
+            val owner = ownerActivity()
+            if (owner != null) {
+                owner.runOnUiThread { owner.mediaNext() }
+            } else {
+                DiagLog.log("sync", "次へ: 所有画面が無いため実行できない")
+            }
+        }
+
+        private fun publishFromSession() {
+            val sess = session ?: run { publishNowPlaying(null); return }
+            val exo = sess.player
+            publishNowPlaying(
+                NowPlaying(
+                    url = sess.videoUrl,
+                    title = sess.detail?.title ?: "",
+                    uploader = sess.detail?.uploader ?: "",
+                    thumbnailUrl = sess.detail?.thumbnailUrl,
+                    isPlaying = runCatching { exo.isPlaying }.getOrDefault(false),
+                    playWhenReady = runCatching { exo.playWhenReady }.getOrDefault(false),
+                    userPaused = sess.userPaused,
+                    positionMs = runCatching { exo.currentPosition }
+                        .getOrDefault(sess.lastKnownPositionMs).coerceAtLeast(0L),
+                    durationMs = runCatching { exo.duration }.getOrDefault(-1L),
+                    audioOnly = sess.audioOnlyMode,
+                    ownerDisplayId = sess.owner?.let {
+                        runCatching { it.display?.displayId }.getOrNull()
+                    } ?: -1,
+                )
+            )
+        }
+
+        /**
+         * 再生中プレイヤーを指定displayで開くIntent (0.9.5)。
+         * 引き継ぎ (continue) で開くため再バッファせず、再生状態も
+         * 変えない (止まっていたものが勝手に鳴らない、0.9.3維持)。
+         */
+        fun openNowPlayingIntent(context: android.content.Context): Intent? {
+            val snap = nowPlaying ?: return null
+            return Intent(context, PlayerActivity::class.java).apply {
+                putExtra(EXTRA_URL, snap.url)
+                putExtra(EXTRA_TITLE, snap.title)
+                putExtra(EXTRA_THUMBNAIL, snap.thumbnailUrl)
+                putExtra(EXTRA_RESUME_MS, snap.positionMs)
+                putExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
+                putExtra(EXTRA_CONTINUE, true)
+                putExtra(EXTRA_LAUNCH_ROUTE, "画面移行")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+        }
+
         /** 同じ動画が再生セッションとして生きていて引き継げるか。 */
         fun hasContinuable(url: String): Boolean {
             val s = session ?: return false
@@ -1846,8 +2015,9 @@ class PlayerActivity : Activity() {
         }
 
         // ボタンの大きさ・文字 (丸画面は小さいチップ)
-        val buttonHeight = Ui.dp(this, if (round) 36f else 44f)
-        val buttonTextSize = if (round) 12f else 13.5f
+        val buttonHeight = Ui.dp(this, if (round) 34f else 44f)
+        // 0.9.5: 丸画面の文字が大きくて読めない報告を受けて縮小
+        val buttonTextSize = if (round) 11f else 13.5f
         val alpha = if (round) 0.92f else 1f
         listOf(
             qualityButton, backButton, addListButton,
@@ -1879,7 +2049,17 @@ class PlayerActivity : Activity() {
         seekBar?.visibility = if (round) View.GONE else View.VISIBLE
         arcView.visibility = if (round) View.VISIBLE else View.GONE
         timeLabel.gravity = if (round) Gravity.CENTER else Gravity.START
-        timeLabel.textSize = if (round) 11.5f else 13f
+        timeLabel.textSize = if (round) 11f else 13f
+        titleLabel.textSize = when {
+            round && audioOnlyMode -> 14.5f
+            round -> 13f
+            audioOnlyMode -> 18f
+            else -> 15f
+        }
+        metaLabel.textSize = if (round) 10.5f else 11.5f
+        bufferingLabel.textSize = if (round) 11.5f else 13f
+        centerIcon.textSize = if (round) 48f else 64f
+        diagLineView?.textSize = if (round) 9f else 10f
         timeLabel.setPadding(Ui.dp(this, if (round) 0f else 6f), 0, 0, 0)
 
         // 下部バーの位置と幅
@@ -1929,7 +2109,7 @@ class PlayerActivity : Activity() {
                 val margin = (466 * 0.13f).toInt()
                 titleLabel.maxLines = 2
                 titleParams.setMargins(margin, margin, margin, 0)
-                metaParams.setMargins(margin, margin + Ui.dp(this, 44f), margin, 0)
+                metaParams.setMargins(margin, margin + Ui.dp(this, 38f), margin, 0)
                 transferParams?.setMargins(margin, margin, 0, 0)
             }
             fullscreen -> {
@@ -1963,9 +2143,9 @@ class PlayerActivity : Activity() {
         transferButton?.let {
             it.layoutParams = transferParams
             it.minHeight = 0
-            it.textSize = if (round) 12f else 13.5f
+            it.textSize = if (round) 11f else 13.5f
             (it.layoutParams as? FrameLayout.LayoutParams)?.height =
-                Ui.dp(this, if (round) 36f else 42f)
+                Ui.dp(this, if (round) 34f else 42f)
         }
         fullscreenButton?.let {
             it.layoutParams = fullscreenParams
@@ -2135,7 +2315,7 @@ class PlayerActivity : Activity() {
             surfaceView.visibility = View.GONE
             backgroundThumb.alpha = 1f
             backgroundThumb.scaleType = ImageView.ScaleType.CENTER_CROP
-            titleLabel.textSize = 18f
+            titleLabel.textSize = if (isRoundDisplay()) 14.5f else 18f
             DiagLog.log("music", "Musicモード表示")
             // 一時停止で開く場合 (復元等) は通知/サービスも出さない (0.9.3)
             if (!userPaused && !pauseWhenReady && !suppressAutoplay) {
@@ -2144,7 +2324,7 @@ class PlayerActivity : Activity() {
         } else {
             surfaceView.visibility = View.VISIBLE
             backgroundThumb.alpha = 0.35f
-            titleLabel.textSize = 15f
+            titleLabel.textSize = if (isRoundDisplay()) 13f else 15f
             // 動画モードでも画面OFF継続がONならサービスは維持する (0.5.1統合)。
             // OFFの場合だけ止める。
             if (!Store.backgroundAudio(this)) AudioService.stop(this)
@@ -2294,6 +2474,7 @@ class PlayerActivity : Activity() {
             backStack.add(currentItem())
         }
         videoUrl = item.url
+        detail = null
         titleLabel.text = item.title
         metaLabel.text = item.uploader
         refreshSubscribeButton()
@@ -2390,8 +2571,37 @@ class PlayerActivity : Activity() {
 
     // ---- 0.9: 外部操作 (MediaSession経由。音声コマンド・メディアボタン) ----
 
+    /** 現在の再生状態をメイン/丸の再生中バーへ公開する (0.9.5)。 */
+    private fun publishNowPlaying() {
+        if (mediaStopped || videoUrl.isBlank()) {
+            publishNowPlaying(null)
+            return
+        }
+        val p = player
+        publishNowPlaying(
+            NowPlaying(
+                url = videoUrl,
+                title = detail?.title ?: titleLabel.text.toString(),
+                uploader = detail?.uploader ?: "",
+                thumbnailUrl = detail?.thumbnailUrl,
+                isPlaying = p?.let { runCatching { it.isPlaying }.getOrDefault(false) } ?: false,
+                playWhenReady = p?.let {
+                    runCatching { it.playWhenReady }.getOrDefault(false)
+                } ?: false,
+                userPaused = userPaused,
+                positionMs = p?.let {
+                    runCatching { it.currentPosition }.getOrDefault(lastKnownPositionMs)
+                }?.coerceAtLeast(0L) ?: lastKnownPositionMs,
+                durationMs = p?.let { runCatching { it.duration }.getOrDefault(-1L) } ?: -1L,
+                audioOnly = audioOnlyMode,
+                ownerDisplayId = runCatching { display?.displayId }.getOrNull() ?: -1,
+            )
+        )
+    }
+
     /** 現在の再生状態をMediaSessionへ出す。位置更新は内部で間引く。 */
     private fun updateMediaState(force: Boolean = false) {
+        publishNowPlaying()
         val p = player
         val state = when {
             mediaStopped -> PlaybackState.STATE_STOPPED
@@ -2905,6 +3115,7 @@ class PlayerActivity : Activity() {
             (sess.transferring || sess.owner !== this)
         if (handedOff) {
             DiagLog.log("player", "onDestroy (画面移行のためプレイヤーは継続)")
+            publishNowPlaying()
         } else {
             saveHistoryNow(lastKnownPositionMs)
             AudioService.stop(this)
@@ -2924,6 +3135,7 @@ class PlayerActivity : Activity() {
 
     private fun releasePlayer() {
         if (session?.player === player) session = null
+        if (nowPlaying?.url == videoUrl) publishNowPlaying(null)
         player?.let {
             runCatching { it.removeListener(playerListener) }
             runCatching { it.clearVideoSurfaceView(surfaceView) }
