@@ -184,6 +184,15 @@ class PlayerActivity : Activity() {
     private var completed = false
     /** 読み込み中に外部から一時停止されたら、再生開始時に止めたままにする (0.9)。 */
     private var pauseWhenReady = false
+    /**
+     * 明示的な再生操作があるまで自動再生しない (0.9.3)。復元・意図しない
+     * 起動・一時停止/停止で立て、タップ再生・外部再生コマンド等の
+     * 明示操作でのみ下ろす。情報取得・403復旧はしご・停滞復旧を
+     * 経由しても playWhenReady=false を維持し、勝手に鳴り出さない。
+     */
+    private var suppressAutoplay = false
+    /** 前面 (onResume済み) か。診断ログで画面OFF/裏の復元を判別する (0.9.3)。 */
+    private var foreground = false
     /** 外部から停止された状態 (MediaSessionへSTOPPEDを出し続けるため、0.9)。 */
     private var mediaStopped = false
     /** 自動復旧の試行回数 (手動の再試行・動画切替・復旧成功でリセット)。 */
@@ -294,6 +303,7 @@ class PlayerActivity : Activity() {
                 DiagLog.log("music", "停止要求で一時停止")
                 runCatching { player?.pause() }
                 userPaused = true
+                suppressAutoplay = true
                 AudioService.stop(this)
                 updateMediaState(force = true)
             }
@@ -340,10 +350,15 @@ class PlayerActivity : Activity() {
             // (画面移行では再生状態を維持する、0.9)。復元で古いIntentが
             // 再生された場合は、止まっていたものを勝手に鳴らさない (0.9.3)。
             val play = freshExplicit && playOnOpenExtra && route != "画面移行"
+            // 止まっていたセッションは、復旧経路でも勝手に鳴らさない (0.9.3)。
+            // 裏再生中 (playWhenReady=true) の引き継ぎはそのまま継続する。
+            if (!play && player?.playWhenReady != true) suppressAutoplay = true
             DiagLog.log(
                 "player",
                 "開始経路=$route 自動再生=" +
-                    if (play) "する(明示操作)" else "しない(再生状態を維持)"
+                    (if (play) "する(明示操作)" else "しない(再生状態を維持)") +
+                    " ${DiagLog.displayInfo(this)}" +
+                    " プロセス起動から=${processAgeMs()}ms"
             )
             if (play) {
                 playOnOpen(initialResumeMs)
@@ -358,13 +373,15 @@ class PlayerActivity : Activity() {
             val resumeMs = if (autoplay) initialResumeMs else restoredResumeMs()
             if (!autoplay) {
                 pauseWhenReady = true
+                suppressAutoplay = true
                 userPaused = true
             }
             DiagLog.log(
                 "player",
                 "開始経路=${if (freshExplicit) route else "復元/不明($route)"} " +
                     "自動再生=${if (autoplay) "する" else "しない(一時停止で開く)"} " +
-                    "resume=${resumeMs}ms"
+                    "resume=${resumeMs}ms ${DiagLog.displayInfo(this)}" +
+                    " プロセス起動から=${processAgeMs()}ms"
             )
             loadDetail(resumeMs = resumeMs, fromTap = autoplay)
         }
@@ -381,6 +398,10 @@ class PlayerActivity : Activity() {
         val ageMs = SystemClock.elapsedRealtime() - tapMs
         return ageMs in 0..120_000L
     }
+
+    /** プロセス起動からの経過。起動直後の復元 (20:01型) の判別用 (0.9.3)。 */
+    private fun processAgeMs(): Long =
+        SystemClock.elapsedRealtime() - MaruTubeApp.startedAtElapsedMs
 
     /** 復元で開くときの続き位置。Intentの位置と履歴の位置の新しい方を使う。 */
     private fun restoredResumeMs(): Long {
@@ -411,10 +432,12 @@ class PlayerActivity : Activity() {
             val play = isFreshExplicit(intent) &&
                 intent.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false) &&
                 route != "画面移行"
+            if (!play && player?.playWhenReady != true) suppressAutoplay = true
             DiagLog.log(
                 "player",
                 "開始経路=$route(onNewIntent) 自動再生=" +
-                    if (play) "する(明示操作)" else "しない(再生状態を維持)"
+                    (if (play) "する(明示操作)" else "しない(再生状態を維持)") +
+                    " ${DiagLog.displayInfo(this)} プロセス起動から=${processAgeMs()}ms"
             )
             if (play) {
                 playOnOpen(intent.getLongExtra(EXTRA_RESUME_MS, 0L))
@@ -953,7 +976,11 @@ class PlayerActivity : Activity() {
             showError("動画URLがありません", "再生開始")
             return
         }
-        DiagLog.log("player", "動画情報取得開始 manual=$manual resume=${resumeMs}ms 世代=$generation")
+        DiagLog.log(
+            "player",
+            "動画情報取得開始 manual=$manual resume=${resumeMs}ms 世代=$generation" +
+                " 前面=$foreground 自動再生抑制=$suppressAutoplay"
+        )
         // 手動再試行・画質切替・403復旧ではキャッシュを使わず取り直す
         YouTubeRepository.video(
             requestUrl, requestQuality,
@@ -1029,7 +1056,9 @@ class PlayerActivity : Activity() {
         releasePlayer()
         prepared = false
         completed = false
-        userPaused = false
+        // 復元・一時停止中は、情報取得や復旧を経由しても止めたまま (0.9.3)
+        val holdPaused = pauseWhenReady || suppressAutoplay
+        userPaused = holdPaused
         bufferingPercent = 0
         bufferedPositionMs = resumeMs
         playbackState = Player.STATE_IDLE
@@ -1045,13 +1074,14 @@ class PlayerActivity : Activity() {
                 (videoDetail.audioItag?.let { "+$it" } ?: "") +
                 " client=${YouTubeRepository.safeQueryParam(videoDetail.streamUrl, "c") ?: "不明"}" +
                 " ua=${YouTubeRepository.userAgentForStreamUrl(videoDetail.streamUrl).second}" +
-                " resume=${resumeMs}ms"
+                " resume=${resumeMs}ms 前面=$foreground" +
+                " 自動再生=${if (holdPaused) "しない(抑制中)" else "する"}"
         )
         // 画面OFF継続用サービスは、前面にいる今のうちに開始しておく
         // (画面OFF後に開始しようとするとOSに止められることがあるため)。
         // 一時停止で開く場合 (復元・外部一時停止中) はサービスも通知も
         // 出さない。再生を始めたときに改めて開始する (0.9.3)。
-        if (!pauseWhenReady && (audioOnlyMode || Store.backgroundAudio(this))) {
+        if (!holdPaused && (audioOnlyMode || Store.backgroundAudio(this))) {
             AudioService.start(
                 this, videoDetail.title, videoDetail.uploader,
                 playing = true,
@@ -1091,17 +1121,22 @@ class PlayerActivity : Activity() {
                 recoveryStepIndex = recoveryStepIndex,
                 recoveryResumeMs = recoveryResumeMs,
                 prepared = false,
-                userPaused = false,
+                userPaused = holdPaused,
                 completed = false,
                 lastKnownPositionMs = resumeMs,
             )
             if (surfaceReady) exoPlayer.setVideoSurfaceView(surfaceView)
             exoPlayer.setMediaSource(buildMediaSource(videoDetail), resumeMs)
-            // 読み込み中に外部から一時停止されていたら止めたまま開始する (0.9)
-            exoPlayer.playWhenReady = !pauseWhenReady
-            if (pauseWhenReady) {
+            // 読み込み中に外部から一時停止されていたら止めたまま開始する (0.9)。
+            // 復元・意図しない起動の抑制中も同じく止めたままにし、抑制は
+            // 明示的な再生操作まで下ろさない (0.9.3)。
+            exoPlayer.playWhenReady = !holdPaused
+            if (holdPaused) {
                 userPaused = true
-                DiagLog.log("media", "外部一時停止中のため止めたまま再生開始")
+                DiagLog.log(
+                    "media",
+                    "自動再生抑制中のため止めたまま再生開始 前面=$foreground"
+                )
             }
             pauseWhenReady = false
             mediaStopped = false
@@ -1418,6 +1453,12 @@ class PlayerActivity : Activity() {
         if (isFinishing || isDestroyed) return
         val resumeMs = resumeOverrideMs ?: lastKnownPositionMs
         if (recoveryAttempts == 0) recoveryResumeMs = resumeMs
+        if (suppressAutoplay) {
+            DiagLog.log(
+                "player",
+                "自動復旧に入るが自動再生抑制中のため止めたままにする 前面=$foreground"
+            )
+        }
 
         // 403以外・初回・既存ストリームあり: まず同じストリームで作り直す (従来通り)
         val currentDetail = detail
@@ -1564,6 +1605,7 @@ class PlayerActivity : Activity() {
             if (p.isPlaying || p.playWhenReady) {
                 p.pause()
                 userPaused = true
+                suppressAutoplay = true
                 AudioService.stop(this)
                 DiagLog.log("player", "一時停止 pos=${p.currentPosition}ms")
                 flashIcon("⏸")
@@ -1575,6 +1617,7 @@ class PlayerActivity : Activity() {
                 p.play()
                 userPaused = false
                 pauseWhenReady = false
+                suppressAutoplay = false
                 mediaStopped = false
                 if (audioOnlyMode || Store.backgroundAudio(this)) {
                     detail?.let { AudioService.start(this, it.title, it.uploader) }
@@ -2094,7 +2137,10 @@ class PlayerActivity : Activity() {
             backgroundThumb.scaleType = ImageView.ScaleType.CENTER_CROP
             titleLabel.textSize = 18f
             DiagLog.log("music", "Musicモード表示")
-            AudioService.start(this, result.title, result.uploader)
+            // 一時停止で開く場合 (復元等) は通知/サービスも出さない (0.9.3)
+            if (!userPaused && !pauseWhenReady && !suppressAutoplay) {
+                AudioService.start(this, result.title, result.uploader)
+            }
         } else {
             surfaceView.visibility = View.VISIBLE
             backgroundThumb.alpha = 0.35f
@@ -2131,6 +2177,13 @@ class PlayerActivity : Activity() {
      * キューが尽きた自動遷移では関連へ行かず停止する。
      */
     private fun navigateNext(reason: String, autoAdvance: Boolean = false) {
+        // 復元・一時停止中は終了時の次曲自動送りもしない (0.9.3)
+        if (autoAdvance && suppressAutoplay) {
+            DiagLog.log("queue", "自動再生抑制中のため次曲へ自動送りしない")
+            AudioService.stop(this)
+            updateMediaState(force = true)
+            return
+        }
         val shuffle = Store.shuffle(this)
         val repeat = Store.repeatMode(this)
         val advance = PlayQueue.peekNext(shuffle, repeat, autoAdvance)
@@ -2187,6 +2240,7 @@ class PlayerActivity : Activity() {
         completed = false
         userPaused = false
         pauseWhenReady = false
+        suppressAutoplay = false
         mediaStopped = false
         runCatching {
             p.seekTo(0L)
@@ -2245,6 +2299,7 @@ class PlayerActivity : Activity() {
         refreshSubscribeButton()
         // 明示操作でない切替 (復元等) は一時停止のまま開く (0.9.3)
         pauseWhenReady = !autoplay
+        suppressAutoplay = !autoplay
         userPaused = !autoplay
         mediaStopped = false
         TubeMediaSession.updateMetadata(
@@ -2407,6 +2462,7 @@ class PlayerActivity : Activity() {
     /** 外部からの再生/再開。読み込み中なら開始時に再生する。 */
     fun mediaPlay() {
         pauseWhenReady = false
+        suppressAutoplay = false
         mediaStopped = false
         userPaused = false
         val p = player
@@ -2451,6 +2507,7 @@ class PlayerActivity : Activity() {
         }
         runCatching { p?.pause() }
         userPaused = true
+        suppressAutoplay = true
         if (AudioService.running) {
             detail?.let { AudioService.update(it.title, it.uploader, playing = false) }
         }
@@ -2461,6 +2518,7 @@ class PlayerActivity : Activity() {
     /** 外部からの停止。一時停止+サービス終了。セッション自体は残す。 */
     fun mediaStop() {
         pauseWhenReady = false
+        suppressAutoplay = true
         runCatching { player?.pause() }
         userPaused = true
         mediaStopped = true
@@ -2747,6 +2805,7 @@ class PlayerActivity : Activity() {
     }
 
     override fun onPause() {
+        foreground = false
         // 画面移行中・引き継ぎ済みの旧画面は再生を止めない (0.6)
         val sess = session
         if (sess != null && (sess.transferring || sess.owner !== this)) {
@@ -2765,7 +2824,7 @@ class PlayerActivity : Activity() {
         DiagLog.log(
             "player",
             "onPause pos=${lastKnownPositionMs}ms wasPlaying=$wasPlayingBeforePause" +
-                " finishing=$isFinishing"
+                " finishing=$isFinishing 自動再生抑制=$suppressAutoplay"
         )
         saveHistoryNow(lastKnownPositionMs)
         // 画面OFF/フリップ閉じ/裏へ回っても、設定ONなら音声だけ継続する (0.5.1)。
@@ -2805,6 +2864,7 @@ class PlayerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = true
         CrashLog.currentScreen = "プレイヤー画面"
         Ui.fullscreen(this)
         Ui.forceRoundWindow(this)
@@ -2821,11 +2881,11 @@ class PlayerActivity : Activity() {
             if (surfaceReady && !audioOnlyMode) {
                 runCatching { player?.setVideoSurfaceView(surfaceView) }
             }
-            if (prepared && !userPaused) runCatching { player?.play() }
+            if (prepared && !userPaused && !suppressAutoplay) runCatching { player?.play() }
             lastProgressAtMs = SystemClock.elapsedRealtime()
             handler.removeCallbacks(progressTicker)
             handler.post(progressTicker)
-        } else if (wasPlayingBeforePause && prepared) {
+        } else if (wasPlayingBeforePause && prepared && !suppressAutoplay) {
             runCatching { player?.play() }
             lastProgressAtMs = SystemClock.elapsedRealtime()
             handler.removeCallbacks(progressTicker)
