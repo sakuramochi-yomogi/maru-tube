@@ -72,7 +72,12 @@ class MainActivity : Activity() {
         CrashLog.currentScreen = "メイン画面"
         setContentView(buildLayout())
         DiagLog.log("main", "onCreate ${DiagLog.displayInfo(this)}")
-        handleIntent(intent)
+        // 復元時は共有/リンクIntentを再実行しない (勝手に再生しない、0.9.3)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        } else {
+            DiagLog.log("main", "復元のため共有/リンクIntentは再実行しない")
+        }
     }
 
     override fun onResume() {
@@ -627,6 +632,7 @@ class MainActivity : Activity() {
 
     private fun openPlayer(
         url: String, title: String?, thumbnailUrl: String?, resumeMs: Long = 0L,
+        route: String = "メイン画面タップ",
     ) {
         DiagLog.log("main", "プレイヤー起動 host=${DiagLog.hostOf(url)} resume=${resumeMs}ms")
         // 既存プレイヤーの終了待ち等で開くまで間がある場合も、タップが
@@ -646,6 +652,7 @@ class MainActivity : Activity() {
                     putExtra(PlayerActivity.EXTRA_CONTINUE, true)
                     // 一覧タップは再生の意思表示。一時停止/終了状態でも再生する (0.9)
                     putExtra(PlayerActivity.EXTRA_PLAY_ON_OPEN, true)
+                    putExtra(PlayerActivity.EXTRA_LAUNCH_ROUTE, route)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }
                 val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
@@ -664,6 +671,7 @@ class MainActivity : Activity() {
                     putExtra(PlayerActivity.EXTRA_THUMBNAIL, thumbnailUrl)
                     putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
                     putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
+                    putExtra(PlayerActivity.EXTRA_LAUNCH_ROUTE, route)
                 })
             }
         }
@@ -1157,7 +1165,7 @@ class MainActivity : Activity() {
         }
         if (url != null) {
             setStatus("リンクを受け取りました: $url")
-            openPlayer(url, null, null)
+            openPlayer(url, null, null, route = "共有/リンク")
         }
     }
 

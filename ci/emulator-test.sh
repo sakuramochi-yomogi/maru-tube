@@ -42,6 +42,19 @@ if [ -f "$ROUND_KT" ]; then
     echo "::error::autoplay return carousel wiring check failed"
     exit 1
   fi
+  # 0.9.3: タスク復元で古い起動Intentが再生され、突然音楽が鳴る問題の
+  # 再発防止。明示操作の新しさ判定・復元時は一時停止で開くこと・
+  # 復元時に連携検索を再実行しないことをソースで確認する
+  # (エミュレータではタスク復元の再現が不安定なため)。
+  PLAYER_KT="app/src/main/java/jp/maruclaude/marutube/PlayerActivity.kt"
+  if grep -q "開始経路=" "$PLAYER_KT" && \
+     grep -q "isFreshExplicit" "$PLAYER_KT" && \
+     grep -q "復元のため連携検索は再実行しない" "$ROUND_KT"; then
+    echo "restore no-autoplay wiring OK (static check)"
+  else
+    echo "::error::restore no-autoplay wiring check failed"
+    exit 1
+  fi
 fi
 
 dump_ui() {

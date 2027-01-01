@@ -71,6 +71,8 @@ class PlayerActivity : Activity() {
         const val EXTRA_AUDIO_ONLY = "audio_only"
         /** 一覧タップで開いたら、一時停止/終了状態の引き継ぎでも再生する (0.9)。 */
         const val EXTRA_PLAY_ON_OPEN = "play_on_open"
+        /** 開始経路 (診断用、0.9.3)。例: メイン一覧タップ/丸画面タップ/連携autoplay/画面移行。 */
+        const val EXTRA_LAUNCH_ROUTE = "launch_route"
 
         /**
          * 再生セッション (0.6): ExoPlayerインスタンスと再生状態をActivityの外に保持し、
@@ -319,21 +321,72 @@ class PlayerActivity : Activity() {
             if (bitmap != null) backgroundThumb.setImageBitmap(bitmap)
         }
         refreshTransferButton()
+        // 開始経路の判定 (0.9.3): 明示操作 (タップ・連携autoplay等) で
+        // 開いたときだけ自動再生する。タスク復元・プロセス再生成では
+        // 古い起動Intentがそのまま再生されるため、タップ時刻が古い/
+        // 無い、または savedInstanceState がある場合は「復元」とみなし、
+        // 一時停止状態で開く (突然音楽が鳴る不具合の修正)。
+        // 裏再生中に画面を消してつけ直した場合はActivityが再生成されず
+        // onResumeだけなので、再生継続の挙動は変わらない。
+        val route = intent?.getStringExtra(EXTRA_LAUNCH_ROUTE)?.take(32) ?: "不明"
+        val restored = savedInstanceState != null
+        val freshExplicit = !restored && isFreshExplicit(intent)
+        val playOnOpenExtra = intent?.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false) == true
         // 画面移行 (0.6): 既存プレイヤーを引き継げれば再バッファなしで継続する
         val continuePlayback = intent?.getBooleanExtra(EXTRA_CONTINUE, false) == true
         if (continuePlayback && tryAdoptSession()) {
             // 引き継ぎ成功。情報取得も再生開始もやり直さない。
             // 履歴など一覧タップで開いた場合は、一時停止/終了状態でも再生する
-            // (画面移行では付けないので、止めたまま移る挙動は変わらない、0.9)。
-            if (intent?.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false) == true) {
+            // (画面移行では再生状態を維持する、0.9)。復元で古いIntentが
+            // 再生された場合は、止まっていたものを勝手に鳴らさない (0.9.3)。
+            val play = freshExplicit && playOnOpenExtra && route != "画面移行"
+            DiagLog.log(
+                "player",
+                "開始経路=$route 自動再生=" +
+                    if (play) "する(明示操作)" else "しない(再生状態を維持)"
+            )
+            if (play) {
                 playOnOpen(initialResumeMs)
             }
         } else {
             if (continuePlayback) {
                 DiagLog.log("player", "画面移行: 引き継げるセッションが無いため通常開始")
             }
-            loadDetail(resumeMs = initialResumeMs, fromTap = true)
+            // 画面移行でセッションを失った場合は、移行前に再生中だった
+            // ときだけ再開する (止めたまま移って勝手に鳴らさない、0.9.3)
+            val autoplay = freshExplicit && (route != "画面移行" || playOnOpenExtra)
+            val resumeMs = if (autoplay) initialResumeMs else restoredResumeMs()
+            if (!autoplay) {
+                pauseWhenReady = true
+                userPaused = true
+            }
+            DiagLog.log(
+                "player",
+                "開始経路=${if (freshExplicit) route else "復元/不明($route)"} " +
+                    "自動再生=${if (autoplay) "する" else "しない(一時停止で開く)"} " +
+                    "resume=${resumeMs}ms"
+            )
+            loadDetail(resumeMs = resumeMs, fromTap = autoplay)
         }
+    }
+
+    /**
+     * 明示操作で今開かれたIntentか (0.9.3)。タップ時刻 (elapsedRealtime) が
+     * 直近2分以内なら明示操作とみなす。タスク復元では古いIntentが
+     * そのまま渡るため時刻が古く、再起動後なら負になる。
+     */
+    private fun isFreshExplicit(intent: Intent?): Boolean {
+        val tapMs = intent?.getLongExtra(EXTRA_TAP_MS, 0L) ?: 0L
+        if (tapMs <= 0L) return false
+        val ageMs = SystemClock.elapsedRealtime() - tapMs
+        return ageMs in 0..120_000L
+    }
+
+    /** 復元で開くときの続き位置。Intentの位置と履歴の位置の新しい方を使う。 */
+    private fun restoredResumeMs(): Long {
+        val historyPos = Store.history(this)
+            .firstOrNull { it.item.url == videoUrl }?.positionMs ?: 0L
+        return maxOf(initialResumeMs, historyPos)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -353,13 +406,30 @@ class PlayerActivity : Activity() {
             refreshShuffleRepeatButtons()
             applyOverlayLayout()
             showOverlayTemporarily()
-            if (intent.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false)) {
+            // 古いIntentの再送では止まっていたものを勝手に鳴らさない (0.9.3)
+            val route = intent.getStringExtra(EXTRA_LAUNCH_ROUTE)?.take(32) ?: "不明"
+            val play = isFreshExplicit(intent) &&
+                intent.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false) &&
+                route != "画面移行"
+            DiagLog.log(
+                "player",
+                "開始経路=$route(onNewIntent) 自動再生=" +
+                    if (play) "する(明示操作)" else "しない(再生状態を維持)"
+            )
+            if (play) {
                 playOnOpen(intent.getLongExtra(EXTRA_RESUME_MS, 0L))
             }
             return
         }
         if (newUrl != videoUrl) {
-            tapAtMs = intent.getLongExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
+            tapAtMs = intent.getLongExtra(EXTRA_TAP_MS, 0L)
+            val freshExplicit = isFreshExplicit(intent)
+            val route = intent.getStringExtra(EXTRA_LAUNCH_ROUTE)?.take(32) ?: "不明"
+            DiagLog.log(
+                "player",
+                "開始経路=${if (freshExplicit) route else "復元/不明($route)"}(onNewIntent) " +
+                    "自動再生=${if (freshExplicit) "する" else "しない(一時停止で開く)"}"
+            )
             switchTo(
                 VideoItem(
                     newUrl,
@@ -369,6 +439,7 @@ class PlayerActivity : Activity() {
                     intent.getStringExtra(EXTRA_THUMBNAIL),
                 ),
                 "新しいリンク",
+                autoplay = freshExplicit,
             )
         }
     }
@@ -977,11 +1048,13 @@ class PlayerActivity : Activity() {
                 " resume=${resumeMs}ms"
         )
         // 画面OFF継続用サービスは、前面にいる今のうちに開始しておく
-        // (画面OFF後に開始しようとするとOSに止められることがあるため)
-        if (audioOnlyMode || Store.backgroundAudio(this)) {
+        // (画面OFF後に開始しようとするとOSに止められることがあるため)。
+        // 一時停止で開く場合 (復元・外部一時停止中) はサービスも通知も
+        // 出さない。再生を始めたときに改めて開始する (0.9.3)。
+        if (!pauseWhenReady && (audioOnlyMode || Store.backgroundAudio(this))) {
             AudioService.start(
                 this, videoDetail.title, videoDetail.uploader,
-                playing = !pauseWhenReady,
+                playing = true,
             )
         }
         // 引き継ぎに失敗した旧セッションのプレイヤーが残っていたら止めてから作る
@@ -2156,7 +2229,12 @@ class PlayerActivity : Activity() {
         switchTo(prev, reason, pushBack = false)
     }
 
-    private fun switchTo(item: VideoItem, reason: String, pushBack: Boolean = true) {
+    private fun switchTo(
+        item: VideoItem,
+        reason: String,
+        pushBack: Boolean = true,
+        autoplay: Boolean = true,
+    ) {
         saveHistoryNow(lastKnownPositionMs)
         if (pushBack && videoUrl.isNotBlank() && videoUrl != item.url) {
             backStack.add(currentItem())
@@ -2165,7 +2243,9 @@ class PlayerActivity : Activity() {
         titleLabel.text = item.title
         metaLabel.text = item.uploader
         refreshSubscribeButton()
-        pauseWhenReady = false
+        // 明示操作でない切替 (復元等) は一時停止のまま開く (0.9.3)
+        pauseWhenReady = !autoplay
+        userPaused = !autoplay
         mediaStopped = false
         TubeMediaSession.updateMetadata(
             title = item.title,
@@ -2634,6 +2714,13 @@ class PlayerActivity : Activity() {
             putExtra(EXTRA_RESUME_MS, pos)
             putExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
             putExtra(EXTRA_CONTINUE, true)
+            putExtra(EXTRA_LAUNCH_ROUTE, "画面移行")
+            // セッションを引き継げなかった場合に、移行前に再生中だった
+            // ときだけ再開するための印 (0.9.3)
+            putExtra(
+                EXTRA_PLAY_ON_OPEN,
+                runCatching { player?.playWhenReady }.getOrDefault(false),
+            )
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         }
         val options = if (onRound) {

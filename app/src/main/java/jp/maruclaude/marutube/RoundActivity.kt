@@ -81,7 +81,13 @@ class RoundActivity : Activity() {
         Ui.fullscreen(this)
         // 実際にどのdisplay・サイズで開いたかを記録 (丸画面に映ったかの判定材料)
         DiagLog.log("round", "RoundActivity onCreate ${DiagLog.displayInfo(this)}")
-        if (!handleLinkIntent(intent)) {
+        // 復元時は連携Intentを再実行しない (古い連携検索で勝手に
+        // 再生しない、0.9.3)。新規の連携は onNewIntent か
+        // savedInstanceState なしの onCreate で届く。
+        if (savedInstanceState != null) {
+            DiagLog.log("link", "復元のため連携検索は再実行しない")
+            showHome()
+        } else if (!handleLinkIntent(intent)) {
             showHome()
         }
     }
@@ -330,7 +336,10 @@ class RoundActivity : Activity() {
                     // カルーセルからのタップ再生も同じ音声のみ設定を引き継ぐ。
                     showCarousel(items, audioOnly = mode == "music")
                     DiagLog.log("link", "autoplay 1件目を再生 mode=$mode (戻り先カルーセル用意済み)")
-                    playItem(first, items, "検索結果", 0L, audioOnly = mode == "music")
+                    playItem(
+                        first, items, "検索結果", 0L,
+                        audioOnly = mode == "music", route = "連携autoplay",
+                    )
                 } else {
                     if (autoplay) DiagLog.log("link", "autoplayだが検索結果が空")
                     showCarousel(items)
@@ -441,6 +450,7 @@ class RoundActivity : Activity() {
         queueName: String,
         resumeMs: Long,
         audioOnly: Boolean,
+        route: String,
     ) {
         PlayQueue.set(queueName, items, items.indexOf(item).coerceAtLeast(0))
         val tapMs = android.os.SystemClock.elapsedRealtime()
@@ -451,6 +461,10 @@ class RoundActivity : Activity() {
             putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
             if (audioOnly) putExtra(PlayerActivity.EXTRA_AUDIO_ONLY, true)
             putExtra(PlayerActivity.EXTRA_TAP_MS, tapMs)
+            putExtra(PlayerActivity.EXTRA_LAUNCH_ROUTE, route)
+            // タップ/連携は再生の意思表示。同じ動画が一時停止中でも
+            // 引き継いで再生する (0.9.3、メイン画面とそろえた)
+            putExtra(PlayerActivity.EXTRA_PLAY_ON_OPEN, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         }
         val onRound = runCatching { display?.displayId }.getOrNull() ==
@@ -523,7 +537,10 @@ class RoundActivity : Activity() {
                 onSelect(item)
                 return@CarouselView
             }
-            playItem(item, items, queueName, resumeFor(item), audioOnly = audioOnly)
+            playItem(
+                item, items, queueName, resumeFor(item),
+                audioOnly = audioOnly, route = "丸画面タップ",
+            )
         }
         carousel = carouselView
         container.addView(
