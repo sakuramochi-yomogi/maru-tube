@@ -16,14 +16,14 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 診断ログ (0.3): 時刻付きイベントを直近200件だけリングバッファ+ファイルに残す。
+ * 診断ログ (0.3): 時刻付きイベントを直近90件だけリングバッファ+ファイルに残す。
  * 「再生が途中で止まった」「丸画面に映らない」を実機から切り分けるための記録。
  * ストリームURL全体やトークンは記録しない (ホスト名のみ)。
  */
 object DiagLog {
 
     private const val FILE_NAME = "diag-log.txt"
-    private const val MAX_LINES = 200
+    private const val MAX_LINES = 90
     private val lines = ArrayDeque<String>()
     private var file: File? = null
     private var appContext: Context? = null
@@ -42,9 +42,27 @@ object DiagLog {
         }
     }
 
+    private var lastNormalized: String? = null
+    private var repeatCount = 0
+
     @Synchronized
     fun log(tag: String, message: String) {
         val clean = message.replace('\n', ' ').take(300)
+        // 0.9.8: 数字 (位置・時刻等) だけ違う同じ行の連発は1行にまとめる。
+        // 「開く」「再生状態同期」等の繰り返しで診断が埋まらないようにする。
+        val normalized = "[$tag] " + clean.replace(Regex("[0-9]+"), "#")
+        if (normalized == lastNormalized && lines.isNotEmpty()) {
+            repeatCount++
+            val last = lines.removeLast()
+            val base = last.replace(Regex(" \\(x[0-9]+\\)$"), "")
+            lines.addLast("$base (x${repeatCount + 1})")
+            runCatching {
+                file?.writeText(lines.joinToString("\n") + "\n")
+            }
+            return
+        }
+        lastNormalized = normalized
+        repeatCount = 0
         val line = "${timeFormat.format(Date())} [$tag] $clean"
         lines.addLast(line)
         while (lines.size > MAX_LINES) lines.removeFirst()
@@ -71,9 +89,27 @@ object DiagLog {
         log(tag, message)
     }
 
+    /**
+     * 診断コピー用 (0.9.8): 数字だけ違う同じ内容の行は、離れていても
+     * 最初の1行+回数にまとめる。開く操作や同期の連発でも短く読める。
+     */
     @Synchronized
-    fun dump(maxLines: Int = MAX_LINES): String =
-        lines.toList().takeLast(maxLines).joinToString("\n")
+    fun dump(maxLines: Int = MAX_LINES): String {
+        val counts = linkedMapOf<String, Int>()
+        val firstLine = linkedMapOf<String, String>()
+        for (line in lines.toList().takeLast(maxLines)) {
+            val body = line.substringAfter("] ", line)
+            val tag = line.substringBefore("] ").substringAfterLast("[")
+            val key = "[$tag] " + body.replace(Regex("[0-9]+"), "#")
+                .replace(Regex(" \\(x[0-9]+\\)$"), "")
+            counts[key] = (counts[key] ?: 0) + 1
+            if (key !in firstLine) firstLine[key] = line
+        }
+        return counts.entries.joinToString("\n") { (key, count) ->
+            val line = firstLine.getValue(key)
+            if (count > 1) "$line (他${count - 1}回)" else line
+        }
+    }
 
     @Synchronized
     fun lastLine(): String = lines.peekLast() ?: "(診断ログなし)"
@@ -127,7 +163,7 @@ object RoundLaunch {
             )
             method.invoke(options, 1)
         }.onFailure {
-            DiagLog.log("round", "setLaunchWindowingMode反射失敗: ${it.javaClass.simpleName}")
+            DiagLog.logOnce("windowing-mode", "round", "setLaunchWindowingMode反射失敗: ${it.javaClass.simpleName}")
         }
         return options
     }

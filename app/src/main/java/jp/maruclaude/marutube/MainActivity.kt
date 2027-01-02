@@ -620,10 +620,11 @@ class MainActivity : Activity() {
             setOnClickListener {
                 // 0.9.7: 明示タップとして移行準備をして開く。再生中なら
                 // 再生が続き、一時停止中なら止まったまま開く。
+                if (!PlayerActivity.shouldAcceptOpen()) return@setOnClickListener
                 val intent = PlayerActivity.openNowPlayingIntent(
                     this@MainActivity, explicitOpen = true, source = "メイン再生中バー",
+                    targetDisplayId = 0,
                 ) ?: return@setOnClickListener
-                DiagLog.log("sync", "メイン再生中バーからプレイヤーを開く")
                 setStatus("再生を開いています…")
                 runCatching {
                     val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
@@ -632,6 +633,10 @@ class MainActivity : Activity() {
                     DiagLog.log("main", "再生中バーから開く失敗 ${it.javaClass.simpleName} -> 通常起動")
                     runCatching { startActivity(intent) }
                 }
+                // 0.9.8: 既存タスクが裏に残らないよう前面へ寄せる
+                window.decorView.postDelayed({
+                    PlayerActivity.bringPlayerTaskToFront(this@MainActivity)
+                }, 350)
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })

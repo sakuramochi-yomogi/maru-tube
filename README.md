@@ -8,10 +8,10 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
 > 非公式クライアントです。ライセンスは GPL-3.0-or-later (`LICENSE` 参照)。
 > NewPipeExtractor (GPL-3.0-or-later) を利用しています。
 >
-> 最新APK: [`releases/maru-tube-0.9.7.apk`](releases/maru-tube-0.9.7.apk)
+> 最新APK: [`releases/maru-tube-0.9.8.apk`](releases/maru-tube-0.9.8.apk)
 
 - applicationId: `jp.maruclaude.marutube`
-- 現在の版: 0.9.7 (再生中表示の「開く」で再生が止まる不具合の修正)
+- 現在の版: 0.9.8 (「開く」でプレイヤーが前に出ない不具合と診断の長さの修正)
 - minSdk 33 / target・compileSdk 35 / Kotlin / Java 17
 
 ## できること (0.1〜)
@@ -21,7 +21,7 @@ Libero Flip の丸いサブディスプレイ (466x466) 向け YouTube ビュー
   「丸画面で開く」ボタン (まるチャーム実績パターン: singleInstance +
   launchDisplayId=2 + 466x466 bounds + 全画面モード。displayId=2が無い環境では
   理由を表示して通常起動にフォールバック)、「診断をコピー」ボタン
-  (版・端末情報・直近200件の診断ログ全文)
+  (版・端末情報・直近90件・重複をまとめた診断ログ)
 - 丸画面: 音声検索 (SpeechRecognizer)、検索結果カルーセル
   (中央1件大きく円形サムネイル+上下に前後候補、上下フリック/タップで送る、中央タップで再生)
 - プレイヤー (0.4〜): Media3 ExoPlayer + SurfaceView。ストリーム選択は

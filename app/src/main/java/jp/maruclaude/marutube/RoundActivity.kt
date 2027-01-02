@@ -257,16 +257,21 @@ class RoundActivity : Activity() {
         })
         stripButtons.addView(Ui.button(this, "開く").apply {
             setOnClickListener {
-                val intent = PlayerActivity.openNowPlayingIntent(
-                    this@RoundActivity, explicitOpen = true, source = "丸画面再生中表示",
-                ) ?: return@setOnClickListener
-                DiagLog.log("sync", "丸画面再生中表示からプレイヤーを開く")
+                if (!PlayerActivity.shouldAcceptOpen()) return@setOnClickListener
                 val onRound = runCatching { display?.displayId }.getOrNull() ==
                     RoundLaunch.ROUND_DISPLAY_ID
+                val intent = PlayerActivity.openNowPlayingIntent(
+                    this@RoundActivity, explicitOpen = true, source = "丸画面再生中表示",
+                    targetDisplayId = if (onRound) RoundLaunch.ROUND_DISPLAY_ID else 0,
+                ) ?: return@setOnClickListener
                 runCatching {
                     if (onRound) startActivity(intent, RoundLaunch.options().toBundle())
                     else startActivity(intent)
                 }.onFailure { runCatching { startActivity(intent) } }
+                // 0.9.8: 既存タスクがホームの裏に残らないよう前面へ寄せる
+                nowPlayingHandler.postDelayed({
+                    PlayerActivity.bringPlayerTaskToFront(this@RoundActivity)
+                }, 350)
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })

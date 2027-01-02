@@ -275,6 +275,37 @@ class PlayerActivity : Activity() {
          * 起動に失敗した場合に備え、所有画面が変わらないままなら
          * 数秒後にフラグを戻す。
          */
+        private var lastExplicitOpenAtMs = 0L
+
+        /** 「開く」連打で画面を作り直し続けないための短い間引き (0.9.8)。 */
+        fun shouldAcceptOpen(): Boolean {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastExplicitOpenAtMs < 900) return false
+            lastExplicitOpenAtMs = now
+            return true
+        }
+
+        /**
+         * 既存プレイヤーのタスクを前面へ出す (0.9.8)。
+         * 丸画面ホーム (singleInstance) とプレイヤー (singleInstance) が
+         * 同じdisplayに並ぶと、CLEAR_TASKで作り直したプレイヤーが
+         * ホームの裏に残り、開いても見えないことが実機で起きた
+         * (RoundActivityのonPauseが出ず、再生中表示を何度も押していた)。
+         * 起動後に自分のタスクを明示的に前面へ寄せる。
+         */
+        fun bringPlayerTaskToFront(context: android.content.Context) {
+            val am = context.getSystemService(android.app.ActivityManager::class.java)
+                ?: return
+            runCatching {
+                am.appTasks.firstOrNull { task ->
+                    runCatching {
+                        task.taskInfo.baseActivity?.className ==
+                            PlayerActivity::class.java.name
+                    }.getOrDefault(false)
+                }?.moveToFront()
+            }
+        }
+
         fun prepareContinueOpen(source: String, url: String? = null): Boolean {
             val sess = session
             if (sess == null || (url != null && sess.videoUrl != url)) {
@@ -315,6 +346,7 @@ class PlayerActivity : Activity() {
             context: android.content.Context,
             explicitOpen: Boolean = false,
             source: String = "通知/セッション",
+            targetDisplayId: Int = -1,
         ): Intent? {
             val snap = nowPlaying ?: return null
             val sess = session?.takeIf { it.videoUrl == snap.url }
@@ -327,12 +359,8 @@ class PlayerActivity : Activity() {
             val pos = sess?.let {
                 runCatching { it.player.currentPosition }.getOrDefault(it.lastKnownPositionMs)
             }?.coerceAtLeast(0L) ?: snap.positionMs
-            if (!explicitOpen) {
-                DiagLog.log(
-                    "sync",
-                    "開くIntent作成 ($source) 状態=${if (wasPlaying) "再生中" else "一時停止中"} pos=${pos}ms"
-                )
-            }
+            // 0.9.8: 通知更新のたびにIntentを作るため、ここでは記録しない
+            // (診断が「開くIntent作成」で埋まっていた)。
             return Intent(context, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_URL, snap.url)
                 putExtra(EXTRA_TITLE, snap.title)
@@ -344,7 +372,25 @@ class PlayerActivity : Activity() {
                 // 一時停止中はfalseで、止まったまま開く (0.9.3維持)。
                 putExtra(EXTRA_PLAY_ON_OPEN, wasPlaying)
                 putExtra(EXTRA_LAUNCH_ROUTE, "画面移行")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                // 0.9.8: 既存プレイヤーが開きたいdisplayに居る場合は
+                // 作り直さず、既存タスクを前面へ出す。CLEAR_TASKで
+                // 作り直すと丸画面ホームの裏に残って見えなかった。
+                // 別displayから移す場合だけ従来通り作り直して引き継ぐ。
+                val ownerDisplay = sess?.owner?.let {
+                    runCatching { it.display?.displayId }.getOrNull()
+                } ?: snap.ownerDisplayId
+                if (explicitOpen && sess != null && ownerDisplay == targetDisplayId) {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                } else {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TASK
+                    )
+                }
             }
         }
 

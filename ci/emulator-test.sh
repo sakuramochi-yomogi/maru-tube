@@ -95,6 +95,16 @@ if [ -f "$ROUND_KT" ]; then
     echo "::error::open-now-playing continue wiring check failed"
     exit 1
   fi
+  # 0.9.8: 「開く」で既存タスクを前面へ出すことと診断短縮を確認する。
+  if grep -q "FLAG_ACTIVITY_REORDER_TO_FRONT" "$PLAYER_KT" && \
+     grep -q "bringPlayerTaskToFront" "$PLAYER_KT" && \
+     grep -q "shouldAcceptOpen" "$ROUND_KT" && \
+     grep -q "MAX_LINES = 90" app/src/main/java/jp/maruclaude/marutube/DiagLog.kt; then
+    echo "open-to-front and short diag wiring OK (static check)"
+  else
+    echo "::error::open-to-front and short diag wiring check failed"
+    exit 1
+  fi
   # 0.9.6: 丸画面プレイヤーの操作ラベル (Toast巨大化対策) を確認する。
   if grep -q "showPlayerMessage" "$PLAYER_KT" && \
      grep -q "statusLabel" "$PLAYER_KT" && \
