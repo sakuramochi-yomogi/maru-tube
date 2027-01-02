@@ -267,19 +267,82 @@ class PlayerActivity : Activity() {
         }
 
         /**
-         * 再生中プレイヤーを指定displayで開くIntent (0.9.5)。
-         * 引き継ぎ (continue) で開くため再バッファせず、再生状態も
-         * 変えない (止まっていたものが勝手に鳴らない、0.9.3維持)。
+         * 明示タップで既存プレイヤーを開く直前の準備 (0.9.7)。
+         * CLEAR_TASK起動では旧画面が新画面より先に破棄されるため、
+         * 移行中フラグを先に立てないと旧画面のonDestroyがセッションを
+         * 解放してしまい、引き継ぎに失敗して一時停止で開いていた。
+         * 開く前に再生中 (playWhenReady) だったかを返す。
+         * 起動に失敗した場合に備え、所有画面が変わらないままなら
+         * 数秒後にフラグを戻す。
          */
-        fun openNowPlayingIntent(context: android.content.Context): Intent? {
+        fun prepareContinueOpen(source: String, url: String? = null): Boolean {
+            val sess = session
+            if (sess == null || (url != null && sess.videoUrl != url)) {
+                DiagLog.log("sync", "開く操作 ($source) セッションなし 引き継ぎ準備=なし")
+                return nowPlaying?.playWhenReady == true
+            }
+            val exo = sess.player
+            val wasPlaying = runCatching { exo.playWhenReady }.getOrDefault(false)
+            val pos = runCatching { exo.currentPosition }
+                .getOrDefault(sess.lastKnownPositionMs).coerceAtLeast(0L)
+            sess.lastKnownPositionMs = pos
+            sess.transferring = true
+            val ownerAtPrepare = sess.owner
+            mainHandler.postDelayed({
+                if (session === sess && sess.transferring && sess.owner === ownerAtPrepare) {
+                    sess.transferring = false
+                    DiagLog.log("sync", "開く操作 ($source) 引き継ぎ未完了のため移行中フラグを戻した")
+                }
+            }, 5_000)
+            DiagLog.log(
+                "sync",
+                "開く操作 ($source) 状態=${if (wasPlaying) "再生中" else "一時停止中"} " +
+                    "pos=${pos}ms 引き継ぎ準備=する"
+            )
+            return wasPlaying
+        }
+
+        /**
+         * 再生中プレイヤーを指定displayで開くIntent (0.9.5、0.9.7修正)。
+         * explicitOpen=true (再生中表示の「開く」タップ) では移行準備を
+         * してから開くため、再生中なら再バッファせず再生が続き、
+         * 一時停止中なら止まったまま開く。引き継ぎに失敗しても、
+         * 開く前に再生中だった場合だけ続き位置から再開する。
+         * 通知・MediaSession用のPendingIntentでは作成時点で移行準備を
+         * できないため、再生中だった印だけを渡して再開に使う。
+         */
+        fun openNowPlayingIntent(
+            context: android.content.Context,
+            explicitOpen: Boolean = false,
+            source: String = "通知/セッション",
+        ): Intent? {
             val snap = nowPlaying ?: return null
+            val sess = session?.takeIf { it.videoUrl == snap.url }
+            val wasPlaying = if (explicitOpen) {
+                prepareContinueOpen(source, snap.url)
+            } else {
+                sess?.let { runCatching { it.player.playWhenReady }.getOrDefault(false) }
+                    ?: snap.playWhenReady
+            }
+            val pos = sess?.let {
+                runCatching { it.player.currentPosition }.getOrDefault(it.lastKnownPositionMs)
+            }?.coerceAtLeast(0L) ?: snap.positionMs
+            if (!explicitOpen) {
+                DiagLog.log(
+                    "sync",
+                    "開くIntent作成 ($source) 状態=${if (wasPlaying) "再生中" else "一時停止中"} pos=${pos}ms"
+                )
+            }
             return Intent(context, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_URL, snap.url)
                 putExtra(EXTRA_TITLE, snap.title)
                 putExtra(EXTRA_THUMBNAIL, snap.thumbnailUrl)
-                putExtra(EXTRA_RESUME_MS, snap.positionMs)
+                putExtra(EXTRA_RESUME_MS, pos)
                 putExtra(EXTRA_TAP_MS, SystemClock.elapsedRealtime())
                 putExtra(EXTRA_CONTINUE, true)
+                // 開く前に再生中だった場合だけ再開する印 (0.9.7)。
+                // 一時停止中はfalseで、止まったまま開く (0.9.3維持)。
+                putExtra(EXTRA_PLAY_ON_OPEN, wasPlaying)
                 putExtra(EXTRA_LAUNCH_ROUTE, "画面移行")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             }
@@ -521,7 +584,9 @@ class PlayerActivity : Activity() {
             // 履歴など一覧タップで開いた場合は、一時停止/終了状態でも再生する
             // (画面移行では再生状態を維持する、0.9)。復元で古いIntentが
             // 再生された場合は、止まっていたものを勝手に鳴らさない (0.9.3)。
-            val play = freshExplicit && playOnOpenExtra && route != "画面移行"
+            // 0.9.7: 「開く」タップで開く前に再生中だった場合 (playOnOpen)
+            // は画面移行でも再生を続ける。一時停止中は印が無く止まったまま。
+            val play = freshExplicit && playOnOpenExtra
             // 止まっていたセッションは、復旧経路でも勝手に鳴らさない (0.9.3)。
             // 裏再生中 (playWhenReady=true) の引き継ぎはそのまま継続する。
             if (!play && player?.playWhenReady != true) suppressAutoplay = true
@@ -602,8 +667,7 @@ class PlayerActivity : Activity() {
             // 古いIntentの再送では止まっていたものを勝手に鳴らさない (0.9.3)
             val route = intent.getStringExtra(EXTRA_LAUNCH_ROUTE)?.take(32) ?: "不明"
             val play = isFreshExplicit(intent) &&
-                intent.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false) &&
-                route != "画面移行"
+                intent.getBooleanExtra(EXTRA_PLAY_ON_OPEN, false)
             if (!play && player?.playWhenReady != true) suppressAutoplay = true
             DiagLog.log(
                 "player",

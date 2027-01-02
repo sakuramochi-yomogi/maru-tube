@@ -82,6 +82,19 @@ if [ -f "$ROUND_KT" ]; then
     echo "::error::now-playing sync wiring check failed"
     exit 1
   fi
+  # 0.9.7: 再生中表示の「開く」で再生が止まる不具合の再発防止。
+  # 明示タップ時に移行準備 (prepareContinueOpen) をしてから開くことと、
+  # 開く前に再生中だった印 (EXTRA_PLAY_ON_OPEN) を渡すことを確認する
+  # (エミュレータでは丸画面・裏再生の再現が不安定なため)。
+  if grep -q "prepareContinueOpen" "$PLAYER_KT" && \
+     grep -q "explicitOpen = true" "$ROUND_KT" && \
+     grep -q "explicitOpen = true" "$MAIN_KT" && \
+     grep -q "putExtra(EXTRA_PLAY_ON_OPEN, wasPlaying)" "$PLAYER_KT"; then
+    echo "open-now-playing continue wiring OK (static check)"
+  else
+    echo "::error::open-now-playing continue wiring check failed"
+    exit 1
+  fi
   # 0.9.6: 丸画面プレイヤーの操作ラベル (Toast巨大化対策) を確認する。
   if grep -q "showPlayerMessage" "$PLAYER_KT" && \
      grep -q "statusLabel" "$PLAYER_KT" && \

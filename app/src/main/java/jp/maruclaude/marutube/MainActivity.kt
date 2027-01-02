@@ -618,13 +618,20 @@ class MainActivity : Activity() {
         })
         barButtons.addView(Ui.button(this, "開く").apply {
             setOnClickListener {
-                val snap = PlayerActivity.nowPlaying ?: return@setOnClickListener
+                // 0.9.7: 明示タップとして移行準備をして開く。再生中なら
+                // 再生が続き、一時停止中なら止まったまま開く。
+                val intent = PlayerActivity.openNowPlayingIntent(
+                    this@MainActivity, explicitOpen = true, source = "メイン再生中バー",
+                ) ?: return@setOnClickListener
                 DiagLog.log("sync", "メイン再生中バーからプレイヤーを開く")
-                // 引き継ぎで開くため再生状態は変えない (0.9.3維持)
-                openPlayer(
-                    snap.url, snap.title, snap.thumbnailUrl, snap.positionMs,
-                    route = "画面移行", playOnOpen = false,
-                )
+                setStatus("再生を開いています…")
+                runCatching {
+                    val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
+                    startActivity(intent, options.toBundle())
+                }.onFailure {
+                    DiagLog.log("main", "再生中バーから開く失敗 ${it.javaClass.simpleName} -> 通常起動")
+                    runCatching { startActivity(intent) }
+                }
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
@@ -785,6 +792,8 @@ class MainActivity : Activity() {
         // 同じ動画が再生中 (丸画面・裏再生含む) なら、作り直さず継続して開く (0.6)
         if (PlayerActivity.hasContinuable(url)) {
             DiagLog.log("main", "再生中の動画を継続してメイン画面で開く")
+            // 0.9.7: 旧画面が先に破棄されてもセッションを解放させない
+            PlayerActivity.prepareContinueOpen("メイン画面タップ($route)", url)
             runCatching {
                 val intent = Intent(this, PlayerActivity::class.java).apply {
                     putExtra(PlayerActivity.EXTRA_URL, url)

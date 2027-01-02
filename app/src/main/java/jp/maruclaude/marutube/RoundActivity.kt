@@ -257,8 +257,9 @@ class RoundActivity : Activity() {
         })
         stripButtons.addView(Ui.button(this, "開く").apply {
             setOnClickListener {
-                val intent = PlayerActivity.openNowPlayingIntent(this@RoundActivity)
-                    ?: return@setOnClickListener
+                val intent = PlayerActivity.openNowPlayingIntent(
+                    this@RoundActivity, explicitOpen = true, source = "丸画面再生中表示",
+                ) ?: return@setOnClickListener
                 DiagLog.log("sync", "丸画面再生中表示からプレイヤーを開く")
                 val onRound = runCatching { display?.displayId }.getOrNull() ==
                     RoundLaunch.ROUND_DISPLAY_ID
@@ -582,6 +583,8 @@ class RoundActivity : Activity() {
         // 同じ動画が再生中 (メイン画面・裏再生含む) なら継続して開く (0.6)
         if (PlayerActivity.hasContinuable(item.url)) {
             DiagLog.log("round", "再生中の動画を継続して丸画面で開く")
+            // 0.9.7: 旧画面が先に破棄されてもセッションを解放させない
+            PlayerActivity.prepareContinueOpen("丸画面タップ($route)", item.url)
             intent.putExtra(PlayerActivity.EXTRA_CONTINUE, true)
             runCatching {
                 if (onRound) startActivity(intent, RoundLaunch.options().toBundle())
